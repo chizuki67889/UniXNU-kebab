@@ -989,3 +989,79 @@ yet.
 Next: use the full QEMU device build (B) once the Linux toolchain is
 installed, or fix the raw fixture's boot_args window. The device is not
 flashed for these tests.
+
+## 2026-11-22: 4 KiB early boot - three page-table bugs and the stage bars
+
+The 4 KiB kernel stopped between the kernel entry and `arm_init`. Bistecting
+with PSCI resets had blamed `PE_init_cpu`; that conclusion was wrong. The
+following defects were found in `osfmk/arm64/start.s` and fixed:
+
+1. `create_l1_table_entry` and `create_l2_block_entries` had an extra
+   `lsl #(TTE_SHIFT)` on the `add` that forms the entry pointer, on top of the
+   `lsl #(TTE_SHIFT)` that already converts the index to a byte offset. Every
+   entry was written eight table slots too far, so the bootstrap tables were
+   mostly empty.
+2. The `adrp lr, EXT(arm_init)` sequence had lost its `add x22 / sub x23`.
+   `adrp` is PC-relative, so with the MMU off it yields the *physical* address;
+   without the conversion the `ret` jumped at a physical address instead of the
+   kernel KVA.
+3. `TCR_EL1.T1SZ` was forced to 16. The 4 KiB geometry selects
+   `T1SZ_BOOT`/`T0SZ_BOOT` = 26 (38-bit VA, L1 index bits 37:30); 16 made the
+   hardware walk an L0 table that the bootstrap code never builds.
+
+`10063-kebab-sp-print.patch` was also a hard blocker: the QEMU probe stores to
+the **KVA** stack while the MMU is still off, i.e. to physical `0xffff...`, and
+the CPU takes a data abort. The patch is now disabled (`*.patch.disabled`) and
+the code was removed. The 11-09 note "the SP-print probe faults earlier" had
+identified this, but the probe had been re-applied to the series.
+
+### Observation method
+
+Colour names were unreliable (the panel scanout is BGRA; alpha-0 colours are
+ambiguous), so the markers are now **stage bars**: `KEBAB_STAGE n` clears the
+screen to black and paints `n` white bars at the top. Counting bars is
+independent of the channel order. Current ladder:
+
+    1  _start                     7  TCR written
+    2  start_first_cpu            8  TTBR0/TTBR1/MAIR written
+    3  boot_args copied           9  VBAR written
+    4  bootstrap pool invalidated 10 SCTLR written (MMU on)
+    5  V=P + KVA mappings built   11 about to return to arm_init
+    6  TTEs visible (dsb)         12 arm_init entered (paints itself)
+
+`arm_init` paints 12 bars from C.
+
+### The framebuffer is outside the boot_args window
+
+`0x9C000000` is not covered by the TTBR0 identity mapping built from
+`boot_args.memSize`, so **every marker store after the MMU is enabled faulted
+in `start_first_cpu`**. The kernel was being killed by the debug marker, not by
+the MMU. Two consequences:
+
+- the "MMU-on blue marker" reports from earlier sessions were the store
+  faulting, never the kernel reaching `arm_init`;
+- the `arm_init` C marker would kill a real boot the same way.
+
+A debug-only device identity mapping for the framebuffer (2 MiB blocks, ATTRINDX
+1, plus an L2 table allocated from the bootstrap pool when the 1 GiB region is
+not covered by the kernel window) was added to `start_first_cpu`. With it the
+post-MMU bars are visible and the MMU transition was proven to work: enabling
+the MMU, executing `mrs`, disabling it again and painting 10 bars succeeds.
+
+### Current blocker
+
+With the MMU on and the identity mapping working, the `ret` to the `arm_init`
+KVA still does not execute (11 bars, no 12). The TTBR1 L1/L2 entries for that
+KVA were reported missing by an MMU-on check and are now re-checked with the MU
+off; `start_first_cpu` paints a persistent band at row 2000 when the entries are
+missing. Next steps:
+
+1. If the band appears: the KVA bootstrap mapping did not create the entry the
+   return address needs. Print/encode `x22`, `x23`, `x30` and the KVA L1 index
+   to find out which of them is not what `DarwinBoot` documents (entry pa
+   `0x80004000`, window 3 GiB).
+2. If it does not appear: the table is right and the problem is the walk -
+   read `TTBR1_EL1` and `TCR_EL1` back after writing them and encode them in
+   bars.
+3. Only then look at `arm_init` itself; `PE_init_cpu`/`fiq_context_init` are
+   still commented out on this path.
