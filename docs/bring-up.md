@@ -1076,3 +1076,29 @@ oBootLog39 encodes the three
 checks as 1/2/3 bands at the bottom of the panel. Next: run this same kernel in
 the QEMU full-device build and inspect ootstrap_pagetables in the monitor, or
 instrument the L1 store itself.
+
+Update (late 11-22, second pass): the KVA mapping problem was worked around by
+building the KVA L1 entry and the 64 MiB kernel-image block mapping by hand in
+start_first_cpu (the create_bootstrap_mapping call did not leave the entry
+TTBR1 needed). With that, rm_init is reached for the first time (12 bars) and
+the boot now runs through processor_bootstrap into rm_vm_init.
+
+Current stop (image 
+oBootLog45, bars painted by kebab_bars()): 31 bars,
+then black and the Qualcomm 900E port. The ladder is 12 = rm_init entry,
+13..18 = sign/slide/cpu_data_init/PE_init_platform(FALSE)/Apple timer
+config/platform_stall, 19..25 = ml_parse_cpu_topology .. rm_vm_init,
+26..31 = rm_vm_init sub-steps (26 entry, 27 before oot_tte, 28 after the
+bootstrap-pool sanity check, 29 after vail_start, 30 after init_ptpages,
+31 after the getsegdatafromheader block), 32 = before pmap_bootstrap,
+33 = after it, 34 = function end.
+
+So the crash is between the mach-o segment parsing and pmap_bootstrap. The
+first thing in that window is kernel_mach_header_is_in_fileset() and the
+PE_get_kc_header() assertions (ssert(segPLKTEXTEXECB &&
+!segSizePLKTEXTEXEC) etc.); with the synthesized prelink those are the most
+likely panic, followed by rm_vm_expand_kernel_el0_mappings().
+
+Next: put a bar right after the fileset block, and try a build that skips the
+fileset branch (kernel_mach_header_is_in_fileset() forced false) to see
+whether the assertions are the stop.
