@@ -36583,4 +36583,14 @@
 		mailbox_mem = "/reserved-memory/mailbox_region";
 		vendor = "/vendor";
 	};
+
+	arm-io {
+		name = "arm-io";
+		device_type = "arm-io";
+		ranges = <0x00 0x00 0x00 0x00 0x00 0x00>;
+		gic {
+			name = "gic";
+			reg = <0x00 0x17a00000 0x00 0x10000 0x00 0x17a60000 0x00 0x100000>;
+		};
+	};
 };

@@ -347,6 +347,8 @@ u64 kebab_gic_stub(u64 ret)
 
 	fb = map_framebuffer(&band);
 	paint_band(fb, band, PAINT_BAND, PAINT_ENTRY);
+	/* Unique entry marker: band 10 magenta, never painted by firmware. */
+	paint_band(fb, band, 10, 0xFFFF00FFu);
 	if (fb != 0) {
 		*(volatile u64 *)(u64)(SCRATCH + 0) = fb;
 		*(volatile u64 *)(u64)(SCRATCH + 8) = band;

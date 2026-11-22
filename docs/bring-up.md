@@ -1065,3 +1065,14 @@ missing. Next steps:
    bars.
 3. Only then look at `arm_init` itself; `PE_init_cpu`/`fiq_context_init` are
    still commented out on this path.
+
+Update (late 11-22): three independent, MMU-off checks - the live x3 L1
+pointer right after the KVA create_bootstrap_mapping call, TTBR1_EL1 later,
+and the same after pinning x22 to VM_KERNEL_LINK_ADDRESS / x23 to the real
+load address - all report that the KVA L1 entry for the rm_init address is
+missing. So the boot_args bases are not the cause; the store either lands in a
+different table or is overwritten. The image 
+oBootLog39 encodes the three
+checks as 1/2/3 bands at the bottom of the panel. Next: run this same kernel in
+the QEMU full-device build and inspect ootstrap_pagetables in the monitor, or
+instrument the L1 store itself.
