@@ -1102,3 +1102,30 @@ likely panic, followed by rm_vm_expand_kernel_el0_mappings().
 Next: put a bar right after the fileset block, and try a build that skips the
 fileset branch (kernel_mach_header_is_in_fileset() forced false) to see
 whether the assertions are the stop.
+
+Update (11-23): the TTBR1 switch was split into two probes. With the bootstrap
+tables, `set_mmu_ttb_alternate(cpu_ttep)` succeeds (39 bars) - so the kernel
+pmap built by `init_ptpages` does map the running code - but the first marker
+after `set_mmu_ttb(invalid_ttep)` faults. The reason is that the framebuffer
+(`0x9C000000`) is outside `boot_args.memSize`, so neither the static kernel
+mapping nor the physmap covers it: with TTBR0 invalidated there is no VA for
+the panel any more, and every post-switch marker store is a data abort. A
+kernel with no post-switch markers (image `noBootLog49`) still stops at 39 bars,
+so the marker was not the only problem, but it hides everything after the
+switch.
+
+Attempts to give the kernel pmap its own framebuffer mapping regressed to 38
+bars (image `noBootLog52`): the 16 MiB device block installer placed just
+before `set_mmu_ttb_alternate` faults while it runs. It needs a branch-by-branch
+probe (L1 entry empty / table / block, `alloc_ptpage` result) before it can be
+trusted. Note `arm_vm_map()` is only compiled under
+`__ARM_KERNEL_PROTECT__ || XNU_MONITOR`, which is why the block installer
+writes the L1/L2 entries by hand.
+
+Process note: a failed kernel build still lets `buildimg.sh` package the stale
+`kernel.macho`; check the build log's `== kernel: ... sha256` line before
+flashing.
+
+Next: (1) probe the FB block installer branch by branch, (2) once post-switch
+markers work, walk `pmap_bootstrap` and the rest of `arm_init`, (3) remember
+`PE_init_cpu`/`fiq_context_init` are still commented out.
