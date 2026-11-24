@@ -1129,3 +1129,32 @@ flashing.
 Next: (1) probe the FB block installer branch by branch, (2) once post-switch
 markers work, walk `pmap_bootstrap` and the rest of `arm_init`, (3) remember
 `PE_init_cpu`/`fiq_context_init` are still commented out.
+
+Update (11-24): QEMU virt is now usable for this kernel. `make-kebab-adt.py`
+takes `KEBAB_ADT_DRAM_BASE` and `UNIXNU_QEMU_ACCEL=tcg` (timebase 62.5 MHz), so
+a kebab payload can be staged into the QEMU profile's ESP with `run-qemu.py`
+(1 GiB) and a 512 MiB window. Two things came out of it:
+
+1. The QEMU 4K reference kernel (same XNU source) reaches
+   `Failed to mount root device @IOKitBSDInit.cpp:904`; its panic screen shows
+   `TCR=0x22a51a251a`, `SCTLR=0x3454593d`, i.e. exactly the values the kebab
+   kernel writes. The generic 4 KiB path is therefore sound.
+2. DarwinBoot reports the kernel's virtual base as the **lowest segment**
+   (`__PRELINK_TEXT`, `0xFFFFFFF00427C000`), not the mach header's link address
+   (`0xfffffff007004000`). XNU corrects that itself in
+   `Lkernelcache_base_found` (`x18 = mh_pa - BA_PHYS_BASE`), but `start.s`
+   computed `arm_init`'s return KVA *before* that correction, so `lr` was
+   shifted by the segment offset. The hand-written KVA mapping added on 11-22
+   made that shifted address executable, which "worked" but left the kernel
+   running 0x2D88000 above its link addresses: every absolute reference (mach-o
+   header, segment table) points at the wrong KVA, which is why `arm_vm_init`
+   died after `arm_init` started.
+
+Fix applied: compute `lr` after the base correction and drop the hand-written
+KVA mapping (`noBootLog54`). Device result: 11 bars plus the single band at row
+2080, i.e. the TTBR1 table still has no L1 entry for `x22`, even though the KVA
+`create_bootstrap_mapping` call runs. Next: dump `x18`, `x22`, `x23` and the
+TTBR1 entry index on the device (bars or a persistent band pattern) to find out
+whether `x18` is zero there (then `x22` is the `__PRELINK_TEXT` base and the
+bootloader's pair needs fixing), and compare `TTBR1_EL1` against the `x3` table
+pointer used by the mapping.
