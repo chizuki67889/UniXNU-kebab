@@ -1158,3 +1158,23 @@ TTBR1 entry index on the device (bars or a persistent band pattern) to find out
 whether `x18` is zero there (then `x22` is the `__PRELINK_TEXT` base and the
 bootloader's pair needs fixing), and compare `TTBR1_EL1` against the `x3` table
 pointer used by the mapping.
+
+Update (11-25): the reason `arm_init` was never entered is now known.  The
+`KEBAB_STAGE` macro loads its band stride into **x14**, and one of those
+markers (stage 15) sat between the V=P and KVA `create_bootstrap_mapping`
+calls.  x14 is the KVA virtual cursor, so the KVA mapping computed its L1
+index from 0x87000 instead of the kernel base and wrote the entry at index 0.
+`arm_init`'s entry was therefore never mapped, no matter what `lr`/`x19` said;
+the QEMU page-table dump showed exactly that (`L1[0] = table`, everything
+else empty).  Removing the marker fixed it (`noBootLog60`).
+
+With that one change the kernel now runs through `arm_init`, `arm_vm_init`,
+`init_ptpages`, `arm_vm_prot_init`, `arm_vm_physmap_init` and the TTBR switch:
+the bars reach mark 40, the first marker painted after `kva_active` (the
+`phystokv()` + cache flush path works, so the frame buffer is reachable through
+the kernel pmap after all).  It stops before mark 41 (`pmap_bootstrap`); marks
+44/45/46/47 bisect the window between `kva_active` and `sane_size`.
+
+Markers now read `boot_args` + 0x28 (`Video.v_baseAddr`, 64-bit aligned) and
+become silent when that value is not a 32-bit physical address, so the same
+kernel can boot in QEMU where no frame buffer base is handed over.
