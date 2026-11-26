@@ -1197,3 +1197,21 @@ The fix to try next: stop trusting `boot_args.virtBase` in `start.s`.  Set
 `x22 = 0xfffffff007004000` (the mach header's link address, known at build
 time) and `x23 = x0` (the mach header's runtime PA).  Every segment is placed
 relative to that header, so one consistent pair is enough for both platforms.
+
+Update (11-26b): `start.s` now derives the base pair from the mach header
+instead of trusting `boot_args`: `x22 = VM_KERNEL_LINK_ADDRESS` (the header's
+link address, a build-time constant) and `x23 = x0` (its runtime physical
+address).  The slide is still subtracted from `x24` so the bootstrap mapping
+starts at the header.  QEMU moved past the fetch that used to fault
+(`0x4b217844` -> `0x4b217858`), so the constant is right, but it still dies on
+a translated fetch later in the bootstrap.
+
+On the device the ladder still stops at the TTBR0 invalidation
+(`set_mmu_ttb(invalid_ttep)`), which is now bisected by compact marks placed
+around it: 41 after the invalid TTBR0, 42 after `flush_mmu_tlb()`, 43 after
+`kva_active = TRUE`.  `kebab_kva_on` is set before the switch so those markers
+paint through `phystokv()` on TTBR1 while TTBR0 is already invalid.
+
+Note for the next session: QEMU zeroes RAM when the guest resets, so a page
+table dumped after the crash is meaningless; only the first `-d int` exception
+tells the truth.
