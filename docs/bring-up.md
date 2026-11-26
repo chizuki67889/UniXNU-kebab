@@ -1215,3 +1215,23 @@ paint through `phystokv()` on TTBR1 while TTBR0 is already invalid.
 Note for the next session: QEMU zeroes RAM when the guest resets, so a page
 table dumped after the crash is meaningless; only the first `-d int` exception
 tells the truth.
+
+Update (11-26c): the marker blackout after the TTBR switch is explained.  The
+panel's physical address is below `gPhysBase` on this board (the DarwinBoot
+window starts above the framebuffer), and `phystokv()` panics for any PA
+outside `[gPhysBase, gPhysBase + real_phys_size)`.  Every post-switch marker
+called `phystokv(kebab_fb_pa)` and therefore panicked right after the switch -
+which also explains why the earlier hand-written framebuffer mappings and the
+`phystokv`-based painters never showed anything.
+
+For bring-up the kernel now keeps the bootstrap V=P map in TTBR0
+(`set_mmu_ttb(invalid_ttep)` is commented out) and leaves `kebab_kva_on`
+FALSE, so the markers keep painting through their physical address.  Restore
+`set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK)` and the KVA path once the kernel
+boots past this point; a real fix maps the framebuffer into the kernel pmap
+(e.g. in `arm_vm_physmap_init` or via the video console later).
+
+Photo analysis note: counting stripes from a hand-held photo needs the actual
+pitch (56 px for `kebab_bars`, 16 px for `kebab_bars_compact`); the code bars
+(`kebab_code`, four full-width bars at rows 2250/2290/2330/2370) are the
+unambiguous channel.
