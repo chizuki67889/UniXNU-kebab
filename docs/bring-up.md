@@ -1178,3 +1178,22 @@ the kernel pmap after all).  It stops before mark 41 (`pmap_bootstrap`); marks
 Markers now read `boot_args` + 0x28 (`Video.v_baseAddr`, 64-bit aligned) and
 become silent when that value is not a 32-bit physical address, so the same
 kernel can boot in QEMU where no frame buffer base is handed over.
+
+Update (11-26): QEMU's boot_args explain the platform split.  On QEMU virt the
+arguments are
+
+    virtBase = 0xFFFFFFF00427C000   (__PRELINK_TEXT, not the mach header)
+    physBase = 0x4807C000           (the mach header's own PA)
+    memSize  = 0x20000000
+
+so `x18 = _mh_execute_header - BA_PHYS_BASE` is zero, the base correction in
+`Lkernelcache_base_found` does nothing and `x22` keeps the wrong value.  On the
+device DarwinBoot places the image so that `x18` is non-zero, the correction
+runs, and `x22` becomes `0xfffffff007004000`.  That is why the same kernel
+clears the MMU enable on the device and faults on the first translated fetch in
+QEMU.
+
+The fix to try next: stop trusting `boot_args.virtBase` in `start.s`.  Set
+`x22 = 0xfffffff007004000` (the mach header's link address, known at build
+time) and `x23 = x0` (the mach header's runtime PA).  Every segment is placed
+relative to that header, so one consistent pair is enough for both platforms.
