@@ -1255,3 +1255,26 @@ ahead of the `old-fw` branch this port started from, and it reads this device
 repository through the same `board.toml`.  The worktree at
 `/home/moemo/unixnu/UniXNU-main` builds the kebab kernel with the combined
 patch; the old checkout stays at `old-fw` as the known-good fallback.
+
+Update (11-27b): the upstream framework builds this kernel, but its firmware
+path does not boot on kebab yet.  A kernel built by
+`/home/moemo/unixnu/UniXNU-main` (upstream `origin/main`, 633 commits newer
+than the `old-fw` branch) links and prelinks fine, and packaging that kernel
+with the old framework produces a working boot image (`noBootLog83`).  The same
+kernel packaged entirely by the new framework boots to a black screen or the
+menu (`noBootLog82`), so the difference is in the new firmware volume or boot
+image writer, not in XNU.
+
+Two local fixes were needed for the new framework:
+
+* `scripts/kebab_stubs.c` defines `arm64_platform_sleep_hook` as a null data
+  symbol.  Newer ArmCpu revisions declare it `weak_import` and assign to it,
+  which the kebab link cannot leave undefined.
+* the new `scripts/unixnu/bootimg.py` does not pass `--dtb` to mkbootimg for
+  header v2, so a v2 board (kebab) fails with "DTB image must not be empty".
+  The header-v2 dtb argument from the old framework was ported over; the image
+  then packs, but the result still does not boot.
+
+Until the firmware path is understood, the working recipe is: build the kernel
+with either checkout, then pack the image with the old framework
+(`tmp/buildimg.sh`, which takes `KERNEL=`).
