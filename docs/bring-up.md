@@ -1235,3 +1235,23 @@ Photo analysis note: counting stripes from a hand-held photo needs the actual
 pitch (56 px for `kebab_bars`, 16 px for `kebab_bars_compact`); the code bars
 (`kebab_code`, four full-width bars at rows 2250/2290/2330/2370) are the
 unambiguous channel.
+
+Update (11-27): the kernel changes are now one reproducible patch.  Until today
+the port lived only in the cached work tree
+(`out/.../tree/.cache/xnu-work`), so a fresh build produced a kernel without any
+of the bring-up fixes.  `patches/xnu/10063-kebab-bringup.patch` now carries the
+whole delta (39 files: the arch patches, the earlier `10063-kebab-*.patch`
+series and every later fix, plus the new files `bsd/dev/kebab_ufs.c`,
+`bsd/kern/source_pthread_bootstrap.c`, `config/MASTER.arm64.kebab` and
+`pexpert/pexpert/arm64/KEBAB.h`), and `patches/xnu/series` selects only it.
+
+The series must not list the individual patches any more: the combined patch
+already contains their hunks (the XnuPrelink security-init and sparse-index
+patches both touch this tree), and applying both fails with
+"patch does not apply".
+
+The framework checkout was also moved forward: `origin/main` is 633 commits
+ahead of the `old-fw` branch this port started from, and it reads this device
+repository through the same `board.toml`.  The worktree at
+`/home/moemo/unixnu/UniXNU-main` builds the kebab kernel with the combined
+patch; the old checkout stays at `old-fw` as the known-good fallback.

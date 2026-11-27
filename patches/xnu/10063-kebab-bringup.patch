@@ -1,0 +1,3111 @@
+diff --git a/EXTERNAL_HEADERS/CoreEntitlements/CoreEntitlements.h b/EXTERNAL_HEADERS/CoreEntitlements/CoreEntitlements.h
+index 60e7e8f..5831a6c 100644
+--- a/EXTERNAL_HEADERS/CoreEntitlements/CoreEntitlements.h
++++ b/EXTERNAL_HEADERS/CoreEntitlements/CoreEntitlements.h
+@@ -5,6 +5,11 @@
+ #ifndef CORE_ENTITLEMENTS_H
+ #define CORE_ENTITLEMENTS_H
+ 
++#define kCSWebBrowserNetworkEntitlement "com.apple.developer.web-browser-engine.networking"
++#define kCSWebBrowserWebContentEntitlement "com.apple.developer.web-browser-engine.webcontent"
++#define kCSWebBrowserGPUEntitlement "com.apple.developer.web-browser-engine.rendering"
++#define kCSWebBrowserHostEntitlement "com.apple.developer.web-browser-engine.host"
++
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+diff --git a/SETUP/kextsymboltool/kextsymboltool.c b/SETUP/kextsymboltool/kextsymboltool.c
+index 2954a39..d9733a8 100644
+--- a/SETUP/kextsymboltool/kextsymboltool.c
++++ b/SETUP/kextsymboltool/kextsymboltool.c
+@@ -98,6 +98,12 @@ seekFile(int fd, off_t offset)
+ 	ToolError err;
+ 
+ 	if (offset != lseek(fd, offset, SEEK_SET)) {
++		struct stat st;
++		/* Linux lseek() returns 0 on character devices such as the
++		 * /dev/null that check_all_exports writes to; not an error. */
++		if (0 == fstat(fd, &st) && S_ISCHR(st.st_mode)) {
++			return kErrorNone;
++		}
+ 		err = kErrorDiskFull;
+ 	} else {
+ 		err = kErrorNone;
+diff --git a/bsd/conf/files b/bsd/conf/files
+index 19b4065..4f8203d 100644
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -106,6 +106,7 @@ bsd/dev/dtrace/fasttrap.c		optional config_dtrace
+ bsd/dev/random/randomdev.c		standard
+ 
+ bsd/dev/memdev.c			standard
++bsd/dev/kebab_ufs.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
+new file mode 100644
+index 0000000..33d1176
+--- /dev/null
++++ b/bsd/dev/kebab_ufs.c
+@@ -0,0 +1,910 @@
++/*
++ * KEBAB internal UFS root device (read-only).
++ *
++ * The Qualcomm UFS host (UFSHCI 2.x/3.x legacy transfer list) must be left
++ * enabled, idle, with the link up and physical DMA addressing working by the
++ * bootloader, which loaded our boot image from it. This driver reuses that
++ * state: it points the transfer request list at its own memory (verifying the
++ * host took it before ringing any doorbell) and issues polled SCSI commands,
++ * one at a time, to LUN 0. It finds one GPT partition by name (boot-arg
++ * ufsroot=, default "userdata") and exposes it as the BSD disk ufsroot0
++ * (rufsroot0), with 512-byte logical sectors over the device's 4 KiB blocks.
++ * Root on it with rd=ufsroot0.
++ *
++ * Read-only unless boot-arg ufsrw=1: every write is bounds-checked against
++ * the partition immediately before it is issued.
++ *
++ * All DMA goes through one physically contiguous allocation (descriptors and
++ * a 1 MiB bounce buffer); the host is not cache coherent, so caches are
++ * cleaned/invalidated around each command. Writes are refused. Firmware must
++ * retain its UFS clocks, PHY, power and identity/bypass IOMMU configuration
++ * for this allocation, not just its own DMA pool. No firmware calls are made.
++ */
++#if defined(__arm64__)
++#include <sys/param.h>
++#include <sys/systm.h>
++
++#include <sys/buf.h>
++#include <sys/conf.h>
++#include <sys/disk.h>
++#include <sys/errno.h>
++#include <sys/fcntl.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <mach/vm_param.h>
++#include <mach/vm_statistics.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++#include <libkern/libkern.h>
++
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
++/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define REG_CAP         0x00
++#define REG_VER         0x08
++#define REG_IS          0x20
++#define REG_IE          0x24
++#define REG_HCS         0x30
++#define REG_HCE         0x34
++#define REG_UTRIACR     0x4c
++#define REG_UTRLBA      0x50
++#define REG_UTRLBAU     0x54
++#define REG_UTRLDBR     0x58
++#define REG_UTRLCLR     0x5c
++#define REG_UTRLRSR     0x60
++#define REG_UTMRLDBR    0x78
++#define REG_UTMRLRSR    0x80
++
++#define CAP_64AS        (1u << 24)
++#define HCS_DP          (1u << 0)
++#define HCS_UTRLRDY     (1u << 1)
++#define IS_FATAL        ((1u << 11) | (7u << 16))
++#define HOST_TIMEOUT_US 100000u
++#define UFS_MMIO_BASE   0x01d84000ull
++#define UFS_MMIO_SIZE   0x30000u
++
++#define UFS_BLOCK       4096u
++#define BOUNCE_SIZE     (1u << 20)
++#define PRDT_CHUNK      (256u << 10)            /* PRDT byte count field: 18 bits */
++#define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
++#define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
++
++struct utrd {
++	uint32_t dw0, dw1, dw2, dw3;
++	uint32_t ucdba, ucdbau;
++	uint32_t resp;          /* [31:16] response UPIU offset, [15:0] length, DWORDs */
++	uint32_t prdt;          /* [31:16] PRDT offset (DWORDs), [15:0] entries */
++};
++
++struct ucd {
++	uint8_t cmd[512];
++	uint8_t resp[512];
++	struct {
++		uint32_t addr_lo, addr_hi, rsvd, dbc;
++	} prdt[PRDT_MAX];
++};
++
++/* Layout of the contiguous DMA allocation. */
++#define DMA_UTRL        0x0000                  /* 1 KiB aligned */
++#define DMA_UCD         0x1000                  /* 128 byte aligned */
++#define DMA_BOUNCE      0x4000
++#define DMA_SIZE        (DMA_BOUNCE + BOUNCE_SIZE)
++
++_Static_assert(sizeof(struct utrd) == 32, "UTRD layout");
++_Static_assert(__builtin_offsetof(struct ucd, resp) == 512, "response offset");
++_Static_assert(__builtin_offsetof(struct ucd, prdt) == 1024, "PRDT offset");
++_Static_assert(DMA_UCD + sizeof(struct ucd) <= DMA_BOUNCE, "DMA layout");
++
++static struct {
++	vm_offset_t regs;
++	vm_offset_t dma;                        /* kernel VA of the DMA allocation */
++	uint64_t dma_pa;
++	uint8_t lun;
++	uint64_t device_blocks;
++	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
++	uint32_t secsize;                       /* logical sector size for the BSD layer */
++	int bmajor, cmajor;
++	dev_t bdev;
++	bool ready;
++	bool writable;                         /* boot-arg ufsrw=1 */
++	bool failed;                           /* DMA storage is never reused after transport failure */
++	bool init_attempted;
++	int init_error;
++} su;
++
++static void kebab_ufs_mark(int band, uint32_t color);
++
++static LCK_GRP_DECLARE(kebab_ufs_grp, "kebab_ufs");
++static LCK_MTX_DECLARE(kebab_ufs_lock, &kebab_ufs_grp);
++
++static inline uint32_t
++ufs_rd(uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(su.regs + off);
++	__asm__ volatile("dsb sy" ::: "memory");
++	return v;
++}
++
++static inline void
++ufs_wr(uint32_t off, uint32_t v)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++	*(volatile uint32_t *)(su.regs + off) = v;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/*
++ * 8796 has no invalidate_dcache64. FlushPoC_DcacheRegion is clean+invalidate,
++ * and becomes a no-op on Apple coherent configurations. Use architectural VA
++ * operations explicitly for this non-coherent host, irrespective of donor
++ * board cache macros. All ranges occupy private cache lines in our wired DMA
++ * allocation. CPU access is forbidden between submission and completion.
++ */
++static void
++dma_sync(uint32_t off, uint32_t len, bool for_device)
++{
++	uint64_t ctr;
++	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
++	vm_size_t line = (vm_size_t)4 << ((ctr >> 16) & 0xf);
++	vm_offset_t start = su.dma + off;
++	vm_offset_t end = start + len;
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (vm_offset_t va = start & ~(line - 1); va < end; va += line) {
++		if (for_device) {
++			__asm__ volatile("dc civac, %0" :: "r"(va) : "memory");
++		} else {
++			__asm__ volatile("dc ivac, %0" :: "r"(va) : "memory");
++		}
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static uint32_t
++ufs_be32(const uint8_t *p)
++{
++	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
++	       (uint32_t)p[2] << 8 | p[3];
++}
++
++static int
++ufs_wait_reg(uint32_t off, uint32_t mask, uint32_t value)
++{
++	for (unsigned i = 0; i < HOST_TIMEOUT_US; i++) {
++		if ((ufs_rd(off) & mask) == value) {
++			return 0;
++		}
++		delay(1);
++	}
++	return ETIMEDOUT;
++}
++
++/* Do not free, inspect, or reuse DMA storage even if abort/stop fails. */
++static void
++ufs_fail(void)
++{
++	su.failed = true;
++	ufs_wr(REG_UTRLCLR, ~1u);                /* legacy UTRLCLR: zero clears slot */
++	ufs_wr(REG_UTRLRSR, 0);
++}
++
++/* Defined below; the write path needs it before its definition. */
++static int ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write);
++
++/*
++ * WRITE(10) of count device blocks from the bounce buffer to lba. The range is
++ * checked against the partition again here: this is the only path that puts
++ * data on the device.
++ */
++static int
++ufs_write_blocks(uint64_t lba, uint32_t count)
++{
++	if (!su.writable || !su.nblocks || count == 0 ||
++	    count > BOUNCE_SIZE / UFS_BLOCK ||
++	    lba < su.first_block || lba - su.first_block >= su.nblocks ||
++	    count > su.nblocks - (lba - su.first_block) || lba + count - 1 > UINT32_MAX) {
++		printf("KEBAB UFS: refusing write of %u blocks at 0x%llx\n", count, lba);
++		return EPERM;
++	}
++	uint8_t cdb[10] = {
++		0x2a, 0,
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(count >> 8), (uint8_t)count, 0
++	};
++	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, true);
++}
++
++static int
++ufs_sync_cache(void)
++{
++	static const uint8_t cdb[10] = { 0x35 };        /* SYNCHRONIZE CACHE(10), whole LUN */
++	return ufs_scsi(cdb, sizeof(cdb), 0, false);
++}
++
++/*
++ * One SCSI command in slot 0, data (if any) to/from the bounce buffer.
++ * Read direction only. Returns 0 or an errno.
++ */
++static int
++ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
++{
++	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD, bounce_pa = su.dma_pa + DMA_BOUNCE;
++
++	if (su.failed) {
++		return EIO;
++	}
++	if (cdb_len > 16 || len > BOUNCE_SIZE || (len & 3)) {
++		return EINVAL;
++	}
++	if (ufs_rd(REG_UTRLDBR) || !(ufs_rd(REG_UTRLRSR) & 1) ||
++	    !(ufs_rd(REG_HCE) & 1) || (ufs_rd(REG_IS) & IS_FATAL)) {
++		ufs_fail();
++		return EIO;
++	}
++	bzero(utrd, sizeof(*utrd));
++	bzero(ucd, sizeof(*ucd));
++
++	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
++	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;   /* W: out, R: in */
++	ucd->cmd[2] = su.lun;
++	ucd->cmd[3] = 0;                        /* task tag == transfer slot */
++	ucd->cmd[12] = (uint8_t)(len >> 24);
++	ucd->cmd[13] = (uint8_t)(len >> 16);
++	ucd->cmd[14] = (uint8_t)(len >> 8);
++	ucd->cmd[15] = (uint8_t)len;
++	memcpy(&ucd->cmd[16], cdb, cdb_len);
++
++	/* DD: 1 = memory to device, 2 = device to memory. */
++	utrd->dw0 = (1u << 28) | ((len ? (write ? 1u : 2u) : 0u) << 25) | (1u << 24);
++	utrd->dw2 = 0x0f;                       /* OCS invalid until updated */
++	utrd->ucdba = (uint32_t)ucd_pa;
++	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
++	utrd->resp = (512u / 4) << 16 | (512u / 4);
++	if (len) {
++		uint32_t n = 0;
++		for (uint32_t done = 0; done < len; done += PRDT_CHUNK, n++) {
++			uint32_t chunk = MIN(PRDT_CHUNK, len - done);
++			ucd->prdt[n].addr_lo = (uint32_t)(bounce_pa + done);
++			ucd->prdt[n].addr_hi = (uint32_t)((bounce_pa + done) >> 32);
++			ucd->prdt[n].dbc = chunk - 1;
++		}
++		utrd->prdt = (1024u / 4) << 16 | n;
++	}
++
++	dma_sync(DMA_UTRL, sizeof(*utrd), true);
++	dma_sync(DMA_UCD, sizeof(*ucd), true);
++	if (len) {
++		dma_sync(DMA_BOUNCE, len, true);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	ufs_wr(REG_UTRLDBR, 1);
++	uint64_t deadline;
++	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++	while (ufs_rd(REG_UTRLDBR) & 1) {
++		if (ufs_rd(REG_IS) & IS_FATAL) {
++			printf("KEBAB UFS: fatal host error: IS 0x%x\n", ufs_rd(REG_IS));
++			ufs_fail();
++			return EIO;
++		}
++		if (mach_absolute_time() >= deadline) {
++			ufs_fail();
++			printf("KEBAB UFS: command 0x%02x timed out\n", cdb[0]);
++			return ETIMEDOUT;
++		}
++		delay(1);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	uint32_t status = ufs_rd(REG_IS);
++	ufs_wr(REG_IS, status);                 /* W1C, after saving error status */
++	if (status & IS_FATAL) {
++		printf("KEBAB UFS: fatal completion: IS 0x%x\n", status);
++		ufs_fail();
++		return EIO;
++	}
++
++	dma_sync(DMA_UTRL, sizeof(*utrd), false);
++	dma_sync(DMA_UCD, sizeof(*ucd), false);
++	if (len) {
++		dma_sync(DMA_BOUNCE, len, false);
++	}
++
++	uint32_t ocs = utrd->dw2 & 0xf;
++	if (ocs || ucd->resp[0] != 0x21 || ucd->resp[2] != su.lun ||
++	    ucd->resp[3] != 0 || ucd->resp[6]) {
++		ufs_fail();
++	}
++	if (su.failed || ucd->resp[7]) {
++		printf("KEBAB UFS: command 0x%02x failed: ocs 0x%x upiu 0x%x response 0x%x status 0x%x\n",
++		    cdb[0], ocs, ucd->resp[0], ucd->resp[6], ucd->resp[7]);
++		/* Retry only TEST UNIT READY with a well-formed unit attention. */
++		unsigned data_len = (unsigned)ucd->resp[10] << 8 | ucd->resp[11];
++		unsigned sense_len = (unsigned)ucd->resp[32] << 8 | ucd->resp[33];
++		uint8_t sense_type = ucd->resp[34] & 0x7f;
++		if (!su.failed && cdb[0] == 0 && ucd->resp[7] == 2 &&
++		    sense_len >= 3 && sense_len <= 18 && data_len >= sense_len + 2 &&
++		    data_len <= sizeof(ucd->resp) - 32 &&
++		    (((sense_type == 0x70 || sense_type == 0x71) && (ucd->resp[36] & 0xf) == 6) ||
++		    ((sense_type == 0x72 || sense_type == 0x73) && (ucd->resp[35] & 0xf) == 6))) {
++			return EAGAIN;
++		}
++		return EIO;
++	}
++	if ((ucd->resp[1] & 0x60) || ufs_be32(ucd->resp + 12) != 0) {
++		printf("KEBAB UFS: short/overflow transfer for command 0x%02x\n", cdb[0]);
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++ufs_read_capacity(void)
++{
++	static const uint8_t cdb[10] = { 0x25 }; /* READ CAPACITY(10) */
++	int error = ufs_scsi(cdb, sizeof(cdb), 8, false);
++	if (error) {
++		return error;
++	}
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	uint32_t last = ufs_be32(b), block_size = ufs_be32(b + 4);
++	if (last == UINT32_MAX || last < 2 || block_size != UFS_BLOCK) {
++		printf("KEBAB UFS: unsupported capacity: last LBA 0x%x block size %u\n", last, block_size);
++		return ENXIO;
++	}
++	su.device_blocks = (uint64_t)last + 1;
++	return 0;
++}
++
++/* READ(10) of count device blocks at lba into the bounce buffer. */
++static int
++ufs_read_blocks(uint64_t lba, uint32_t count)
++{
++	if (count == 0 || count > BOUNCE_SIZE / UFS_BLOCK ||
++	    lba >= su.device_blocks || count > su.device_blocks - lba) {
++		return EINVAL;
++	}
++	uint8_t cdb[10] = {
++		0x28, 0,
++		(uint8_t)(lba >> 24), (uint8_t)(lba >> 16), (uint8_t)(lba >> 8), (uint8_t)lba,
++		0, (uint8_t)(count >> 8), (uint8_t)count, 0
++	};
++	return ufs_scsi(cdb, sizeof(cdb), count * UFS_BLOCK, false);
++}
++
++static int
++ufs_find_partition(const char *want)
++{
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
++	int error = ufs_read_blocks(1, 1);
++	if (error) {
++		return error;
++	}
++	if (memcmp(b, "EFI PART", 8) != 0) {
++		printf("KEBAB UFS: LUN %u has no GPT\n", su.lun);
++		return ENXIO;
++	}
++	uint64_t entry_lba;
++	uint32_t nent, esz;
++	memcpy(&entry_lba, b + 72, 8);
++	memcpy(&nent, b + 80, 4);
++	memcpy(&esz, b + 84, 4);
++	uint64_t first_usable, last_usable;
++	memcpy(&first_usable, b + 40, 8);
++	memcpy(&last_usable, b + 48, 8);
++	if (first_usable < 2 || last_usable < first_usable || last_usable >= su.device_blocks ||
++	    esz != 128 || nent == 0 || nent > BOUNCE_SIZE / esz) {
++		printf("KEBAB UFS: unsupported GPT entries %u x %u\n", nent, esz);
++		return ENXIO;
++	}
++	error = ufs_read_blocks(entry_lba, (nent * esz + UFS_BLOCK - 1) / UFS_BLOCK);
++	if (error) {
++		return error;
++	}
++	for (uint32_t i = 0; i < nent; i++) {
++		const uint8_t *e = b + i * esz;
++		static const uint8_t unused_guid[16] = { 0 };
++		if (memcmp(e, unused_guid, sizeof(unused_guid)) == 0) {
++			continue;
++		}
++		char name[37];
++		unsigned c;
++		for (c = 0; c < 36; c++) {
++			uint16_t ch = (uint16_t)(e[56 + 2 * c] | e[57 + 2 * c] << 8);
++			if (ch == 0 || ch > 0x7f) {
++				break;
++			}
++			name[c] = (char)ch;
++		}
++		if (c < 36 && (e[56 + 2 * c] || e[57 + 2 * c])) {
++			continue;                      /* do not match a non-ASCII suffix */
++		}
++		name[c] = 0;
++		if (strcmp(name, want) != 0) {
++			continue;
++		}
++		uint64_t first, last;
++		memcpy(&first, e + 32, 8);
++		memcpy(&last, e + 40, 8);
++		if (last < first || first < first_usable || last > last_usable) {
++			return ENXIO;
++		}
++		su.first_block = first;
++		su.nblocks = last - first + 1;
++		return 0;
++	}
++	printf("KEBAB UFS: no GPT partition named \"%s\"\n", want);
++	return ENOENT;
++}
++
++static int
++ufs_take_over_host(void)
++{
++	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
++	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
++		printf("KEBAB UFS: host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
++		return ENXIO;
++	}
++	if (ufs_rd(REG_UTRLDBR) || ufs_rd(REG_UTMRLDBR)) {
++		printf("KEBAB UFS: requests outstanding from the bootloader\n");
++		return EBUSY;
++	}
++	if (ufs_rd(REG_IS) & IS_FATAL) {
++		printf("KEBAB UFS: firmware left a fatal error: IS 0x%x\n", ufs_rd(REG_IS));
++		return EIO;
++	}
++	ufs_wr(REG_IE, 0);                      /* polled operation */
++	ufs_wr(REG_UTRIACR, 0);                 /* no interrupt aggregation */
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	ufs_wr(REG_UTRLRSR, 0);
++	ufs_wr(REG_UTMRLRSR, 0);                /* no task management in this driver */
++	if (ufs_wait_reg(REG_UTRLRSR, 1, 0) || ufs_wait_reg(REG_UTMRLRSR, 1, 0) ||
++	    ufs_rd(REG_UTRLDBR) || ufs_rd(REG_UTMRLDBR)) {
++		printf("KEBAB UFS: could not stop firmware request lists\n");
++		return EBUSY;
++	}
++	uint64_t list = su.dma_pa + DMA_UTRL;
++	dma_sync(DMA_UTRL, 1024, true);          /* all 32 possible slots start empty */
++	ufs_wr(REG_UTRLBA, (uint32_t)list);
++	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
++	/* Never ring a doorbell unless the host uses our list. */
++	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32)) {
++		printf("KEBAB UFS: host did not take our request list\n");
++		return EIO;
++	}
++	ufs_wr(REG_UTRLRSR, 1);
++	if (ufs_wait_reg(REG_UTRLRSR, 1, 1) ||
++	    ufs_wait_reg(REG_HCS, HCS_UTRLRDY, HCS_UTRLRDY)) {
++		printf("KEBAB UFS: transfer list did not start\n");
++		ufs_wr(REG_UTRLRSR, 0);
++		return EIO;
++	}
++	return 0;
++}
++
++static int
++kebab_ufs_open(dev_t dev, int flags, __unused int devtype, __unused struct proc *p)
++{
++	if (minor(dev) != 0 || !su.ready) {
++		return ENXIO;
++	}
++	return ((flags & FWRITE) && !su.writable) ? EROFS : 0;
++}
++
++static int
++kebab_ufs_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
++{
++	return 0;
++}
++
++static void
++kebab_ufs_strategy(buf_t bp)
++{
++	int error = 0;
++	caddr_t vaddr = NULL;
++	uint32_t count = buf_count(bp);
++	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
++
++	lck_mtx_lock(&kebab_ufs_lock);
++	uint64_t off = 0;
++	buf_setresid(bp, count);
++	if (!su.ready || minor(buf_device(bp)) != 0) {
++		error = ENXIO;
++		goto done;
++	}
++	bool rd = (buf_flags(bp) & B_READ) != 0;
++	if (!rd && !su.writable) {
++		error = EROFS;
++		goto done;
++	}
++	if (buf_blkno(bp) < 0 || (uint64_t)buf_blkno(bp) > part_bytes / su.secsize) {
++		error = EINVAL;
++		goto done;
++	}
++	off = (uint64_t)buf_blkno(bp) * su.secsize;
++	if (count > part_bytes - off) {
++		error = EINVAL;
++		goto done;
++	}
++	if (count == 0) {
++		goto done;
++	}
++	if (buf_map(bp, &vaddr)) {
++		error = EIO;
++		goto done;
++	}
++
++	for (uint32_t done = 0; done < count;) {
++		uint64_t pos = off + done;
++		uint64_t lba = pos / UFS_BLOCK;
++		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
++		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
++		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
++		void *bounce = (void *)(su.dma + DMA_BOUNCE);
++		if (rd) {
++			error = ufs_read_blocks(su.first_block + lba, blocks);
++			if (!error) {
++				memcpy(vaddr + done, (const char *)bounce + skip, want);
++			}
++		} else {
++			/* Partial device blocks at either end: read, merge, write back. */
++			if (skip || (want % UFS_BLOCK)) {
++				error = ufs_read_blocks(su.first_block + lba, blocks);
++			}
++			if (!error) {
++				memcpy((char *)bounce + skip, vaddr + done, want);
++				error = ufs_write_blocks(su.first_block + lba, blocks);
++			}
++		}
++		if (error) {
++			/* Keep the first error: a later chunk must not erase it. */
++			break;
++		}
++		done += want;
++		buf_setresid(bp, count - done);
++	}
++	buf_unmap(bp);
++
++done:
++	lck_mtx_unlock(&kebab_ufs_lock);
++	if (error) {
++		buf_seterror(bp, error);
++	}
++	buf_biodone(bp);
++}
++
++static int
++kebab_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
++    __unused struct proc *p, int is_char)
++{
++	uint32_t f;
++	uint64_t o;
++
++	switch (cmd) {
++	case DKIOCGETBLOCKSIZE:
++		f = su.secsize;
++		goto out32;
++	case DKIOCSETBLOCKSIZE:
++		if (is_char) {
++			return ENODEV;
++		}
++		memcpy(&f, data, sizeof(f));
++		if (f < DEV_BSIZE || f > UFS_BLOCK || (f & (f - 1))) {
++			return EINVAL;
++		}
++		lck_mtx_lock(&kebab_ufs_lock);
++		su.secsize = f;
++		lck_mtx_unlock(&kebab_ufs_lock);
++		return 0;
++	case DKIOCGETPHYSICALBLOCKSIZE:
++		f = UFS_BLOCK;
++		goto out32;
++	case DKIOCGETBLOCKCOUNT:
++		o = su.nblocks * UFS_BLOCK / su.secsize;
++		goto out64;
++	case DKIOCISWRITABLE:
++		f = su.writable;
++		goto out32;
++	case DKIOCSYNCHRONIZE:
++	case DKIOCSYNCHRONIZECACHE: {
++		if (!su.writable) {
++			return 0;
++		}
++		lck_mtx_lock(&kebab_ufs_lock);
++		int error = ufs_sync_cache();
++		lck_mtx_unlock(&kebab_ufs_lock);
++		return error;
++	}
++	case DKIOCGETMAXBLOCKCOUNTREAD:
++		o = BOUNCE_SIZE / su.secsize;
++		goto out64;
++	case DKIOCGETMAXBLOCKCOUNTWRITE:
++		o = su.writable ? BOUNCE_SIZE / su.secsize : 0;
++		goto out64;
++	case DKIOCGETMAXSEGMENTCOUNTREAD:
++	case DKIOCGETMAXSEGMENTCOUNTWRITE:
++		o = 1;
++		goto out64;
++	default:
++		return ENOTTY;
++	}
++out32:
++	memcpy(data, &f, sizeof(f));
++	return 0;
++out64:
++	memcpy(data, &o, sizeof(o));
++	return 0;
++}
++
++static int
++kebab_ufs_bioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return kebab_ufs_ioctl(dev, cmd, data, flag, p, 0);
++}
++
++static int
++kebab_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	return kebab_ufs_ioctl(dev, cmd, data, flag, p, 1);
++}
++
++static int
++kebab_ufs_psize(__unused dev_t dev)
++{
++	return su.ready ? (int)MIN(su.nblocks * UFS_BLOCK / su.secsize, INT_MAX) : -1;
++}
++
++static int
++kebab_ufs_read(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	return physio(kebab_ufs_strategy, NULL, dev, B_READ, minphys, uio, (int)su.secsize);
++}
++
++static int
++kebab_ufs_write(dev_t dev, struct uio *uio, __unused int ioflag)
++{
++	if (!su.writable) {
++		return EROFS;
++	}
++	return physio(kebab_ufs_strategy, NULL, dev, B_WRITE, minphys, uio, (int)su.secsize);
++}
++
++static const struct bdevsw kebab_ufs_bdevsw = {
++	.d_open     = kebab_ufs_open,
++	.d_close    = kebab_ufs_close,
++	.d_strategy = kebab_ufs_strategy,
++	.d_ioctl    = kebab_ufs_bioctl,
++	.d_dump     = eno_dump,
++	.d_psize    = kebab_ufs_psize,
++	.d_type     = D_DISK,
++};
++
++static const struct cdevsw kebab_ufs_cdevsw = {
++	.d_open       = kebab_ufs_open,
++	.d_close      = kebab_ufs_close,
++	.d_read       = kebab_ufs_read,
++	.d_write      = kebab_ufs_write,
++	.d_ioctl      = kebab_ufs_cioctl,
++	.d_stop       = eno_stop,
++	.d_reset      = eno_reset,
++	.d_ttys       = NULL,
++	.d_select     = eno_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_DISK,
++};
++
++static int
++kebab_ufs_init(void)
++{
++	kebab_ufs_mark(0, 0xFFFF8000u);
++	DTEntry node;
++	const void *prop = NULL;
++	uint64_t reg[2];
++	unsigned int size = 0;
++	char want[64] = "userdata";
++	int error;
++
++	if (SecureDTLookupEntry(NULL, "/kebab-ufs", &node) != kSuccess ||
++	    SecureDTGetProperty(node, "reg", &prop, &size) != kSuccess ||
++	    size != sizeof(reg)) {
++		printf("KEBAB UFS: no /kebab-ufs node in the device tree\n");
++		return ENXIO;
++	}
++	/* ADT properties are only 4-byte aligned: copy the two LE uint64_t cells. */
++	memcpy(reg, prop, sizeof(reg));
++	if (reg[0] != UFS_MMIO_BASE || reg[1] < UFS_MMIO_SIZE) {
++		printf("KEBAB UFS: invalid absolute /kebab-ufs reg\n");
++		return ENXIO;
++	}
++	PE_parse_boot_argn("ufsroot", want, sizeof(want));
++	want[sizeof(want) - 1] = 0;
++	if (want[0] == 0 || strlen(want) > 36) {
++		return EINVAL;
++	}
++
++	su.regs = ml_io_map((vm_offset_t)reg[0], UFS_MMIO_SIZE);
++	if (!su.regs) {
++		return ENOMEM;
++	}
++	kebab_ufs_mark(0, 0xFFFF0000u);
++	uint32_t ver = ufs_rd(REG_VER), cap = ufs_rd(REG_CAP);
++	printf("KEBAB UFS: VER 0x%x CAP 0x%x HCE 0x%x HCS 0x%x\n",
++	    ver, cap, ufs_rd(REG_HCE), ufs_rd(REG_HCS));
++	/* 1.x command types differ; 4.x/MCQ and unknown versions are not handled. */
++	if (ver != 0x200 && ver != 0x210 && ver != 0x300 && ver != 0x310) {
++		printf("KEBAB UFS: unsupported UFSHCI version\n");
++		return ENXIO;
++	}
++	ppnum_t max_pnum = (cap & CAP_64AS) ? 0 : (ppnum_t)atop_64(UINT32_MAX);
++	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, 0x3fff, max_pnum, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("KEBAB UFS: no contiguous DMA memory\n");
++		return ENOMEM;
++	}
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)su.dma);
++	if (!pn) {
++		return ENOMEM;
++	}
++	su.dma_pa = ptoa_64(pn);
++	if ((su.dma & 0x3fff) || (su.dma_pa & 0x3fff) ||
++	    (!(cap & CAP_64AS) && su.dma_pa + DMA_SIZE - 1 > UINT32_MAX)) {
++		return EINVAL;
++	}
++	/* kmem_alloc_contig wires contiguous pages; verify before publishing DMA. */
++	for (vm_size_t off = 0; off < DMA_SIZE; off += 0x4000) {
++		ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)(su.dma + off));
++		if (!page || ptoa_64(page) != su.dma_pa + off) {
++			printf("KEBAB UFS: noncontiguous DMA allocation\n");
++			return ENOMEM;
++		}
++	}
++	printf("KEBAB UFS: DMA PA 0x%llx size 0x%x (firmware must allow physical DMA)\n",
++	    su.dma_pa, DMA_SIZE);
++	su.lun = 0;
++	su.secsize = DEV_BSIZE;
++
++	/*
++	 * Writes stay off unless asked for: the bring-up path only reads, and a
++	 * stray write would destroy the volume this kernel is running from.
++	 */
++	uint32_t ufsrw = 0;
++	if (PE_parse_boot_argn("ufsrw", &ufsrw, sizeof(ufsrw)) && ufsrw) {
++		su.writable = true;
++	}
++
++	error = ufs_take_over_host();
++	if (!error) {
++		static const uint8_t tur[6] = { 0x00 };
++		/* The first command after the bootloader may report a unit attention. */
++		for (int i = 0; i < 3; i++) {
++			error = ufs_scsi(tur, sizeof(tur), 0, false);
++			if (error != EAGAIN) {
++				break;
++			}
++		}
++	}
++	if (!error) {
++		kebab_ufs_mark(0, 0xFFFFFF00u);
++	}
++	if (!error) {
++		error = ufs_read_capacity();
++	}
++	if (!error) {
++		kebab_ufs_mark(0, 0xFF00FF00u);
++	}
++	if (!error) {
++		error = ufs_find_partition(want);
++	}
++	if (!error) {
++		kebab_ufs_mark(0, 0xFF00FFFFu);
++	}
++	if (error) {
++		return error;
++	}
++
++	su.bmajor = bdevsw_add(-1, &kebab_ufs_bdevsw);
++	if (su.bmajor < 0) {
++		return ENXIO;
++	}
++	su.cmajor = cdevsw_add_with_bdev(-1, &kebab_ufs_cdevsw, su.bmajor);
++	if (su.cmajor < 0) {
++		bdevsw_remove(su.bmajor, &kebab_ufs_bdevsw);
++		return ENXIO;
++	}
++	su.bdev = makedev(su.bmajor, 0);
++	void *block_node = devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0440, "ufsroot0");
++	void *char_node = devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0440, "rufsroot0");
++
++	if (!block_node || !char_node) {
++		if (block_node) {
++			devfs_remove(block_node);
++		}
++		if (char_node) {
++			devfs_remove(char_node);
++		}
++		cdevsw_remove(su.cmajor, &kebab_ufs_cdevsw);
++		bdevsw_remove(su.bmajor, &kebab_ufs_bdevsw);
++		return ENOMEM;
++	}
++	su.ready = true;
++	kebab_ufs_mark(0, 0xFF0000FFu);
++	printf("KEBAB UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB, %s\n",
++	    want, su.lun, su.first_block, su.nblocks * UFS_BLOCK >> 20,
++	    su.writable ? "read-write" : "read-only");
++	return 0;
++}
++
++/* Root device for rd=ufsroot0 (IOFindBSDRoot). */
++int kebab_ufs_rootdev(dev_t *dev);
++
++/* Framebuffer marker exported by the GIC stub through bsd_init.c. */
++extern uint64_t kebab_fb_va;
++extern uint64_t kebab_fb_band;
++
++static void
++kebab_ufs_mark(int band, uint32_t color)
++{
++	volatile uint32_t *p;
++
++	if (kebab_fb_va == 0 || kebab_fb_band == 0) {
++		return;
++	}
++	p = (volatile uint32_t *)(kebab_fb_va + kebab_fb_band * (uint64_t)band);
++	for (uint64_t i = 0; i < kebab_fb_band / 4; i++) {
++		p[i] = color;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++int
++kebab_ufs_rootdev(dev_t *dev)
++{
++	kebab_ufs_mark(0, 0xFFFFFFFFu);
++	/* Bring-up: rootdev runs once from bsd_init, before any other UFS user.
++	 * The mutex is skipped here: taking it before the timer/interrupt state
++	 * is settled parks the boot in the lock slow path.  The bdev entry
++	 * points still take it for normal I/O. */
++	if (!su.init_attempted) {
++		su.init_attempted = true;
++		su.init_error = kebab_ufs_init();
++	}
++	int error = su.init_error;
++	/* One visible result colour: green ok, red ENXIO, orange ENOMEM,
++	 * yellow EINVAL, cyan EAGAIN, magenta anything else. */
++	switch (error) {
++	case 0:
++		kebab_ufs_mark(0, 0xFF00FF00u);
++		break;
++	case ENXIO:
++		kebab_ufs_mark(0, 0xFFFF0000u);
++		break;
++	case ENOMEM:
++		kebab_ufs_mark(0, 0xFFFF8000u);
++		break;
++	case EINVAL:
++		kebab_ufs_mark(0, 0xFFFFFF00u);
++		break;
++	case EAGAIN:
++		kebab_ufs_mark(0, 0xFF00FFFFu);
++		break;
++	default:
++		kebab_ufs_mark(0, 0xFFFF00FFu);
++		break;
++	}
++	if (!error) {
++		*dev = su.bdev;
++	}
++	return error;
++}
++#endif /* __arm64__ */
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index bb558ee..4139519 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -203,6 +203,35 @@
+ #include <tests/xnupost.h>
+ #endif
+ 
++extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
++
++/* Filled by the GIC stub once it maps the GOP framebuffer; the BSD markers
++ * paint directly through these values, so they never call ml_io_map. */
++uint64_t kebab_fb_va = 0;
++uint64_t kebab_fb_band = 0;
++
++static void
++kebab_bsd_mark(int band)
++{
++	uint64_t bytes;
++	/* Index = band - 14; avoid the GIC white/yellow/green/blue/magenta palette. */
++	static const uint32_t colors[8] = {
++		0xFFFFFFFFu, 0xFFFF0000u, 0xFF00FF00u, 0xFFFFFF00u,
++		0xFF0000FFu, 0xFF00FFFFu, 0xFFFF8000u, 0xFF808080u
++	};
++	volatile uint32_t *p;
++
++	if (band < 14 || band >= 22 || kebab_fb_va == 0 || kebab_fb_band == 0) {
++		return;
++	}
++	bytes = kebab_fb_band;
++	p = (volatile uint32_t *)(kebab_fb_va + bytes * (uint64_t)(band - 14));
++	for (uint64_t i = 0; i < bytes / 4; i++) {
++		p[i] = colors[band - 14];
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
+ void * get_user_regs(thread_t);         /* XXX kludge for <machine/thread.h> */
+ void IOKitInitializeTime(void);         /* XXX */
+ void IOSleep(unsigned int);             /* XXX */
+@@ -487,6 +516,11 @@ bsd_init(void)
+ 		.p_csflags = CS_VALID,
+ 	};
+ 	struct task_ro_data kerntask_ro_data = { };
++
++	/* Binary GIC/timer stub is installed; enable IRQs only now. */
++	ml_set_interrupts_enabled(TRUE);
++	kebab_bsd_mark(16);
++	panic("KEBAB PANIC TEST");
+ #if CONFIG_NETBOOT || CONFIG_IMAGEBOOT
+ 	boolean_t       netboot = FALSE;
+ #endif
+@@ -504,17 +538,21 @@ bsd_init(void)
+ #endif
+ 
+ 	throttle_init();
++	kebab_bsd_mark(14);
+ 
+-	printf(copyright);
++	/* Bring-up: no serial or video console exists at bsd_init; skip the
++	 * blocking copyright printf. */
+ 
+ #if CONFIG_DEV_KMEM
+ 	bsd_init_kprintf("calling dev_kmem_init\n");
+ 	dev_kmem_init();
+ #endif
+ 
++	kebab_bsd_mark(15);
+ 	/* Initialize kauth subsystem before instancing the first credential */
+ 	bsd_init_kprintf("calling kauth_init\n");
+ 	kauth_init();
++	kebab_bsd_mark(17);
+ 
+ 	/* kernel_task->proc = kernproc; */
+ 	set_bsdtask_info(kernel_task, (void *)kernproc);
+@@ -539,6 +577,7 @@ bsd_init(void)
+ 	kauth_cred_set(&kernproc_ro_data.p_ucred.__smr_ptr, vfs_context0.vc_ucred);
+ 	kernproc->p_proc_ro = proc_ro_alloc(kernproc, &kernproc_ro_data,
+ 	    kernel_task, &kerntask_ro_data);
++	kebab_bsd_mark(18);
+ 
+ 	/* give kernproc a name */
+ 	bsd_init_kprintf("calling process_name\n");
+@@ -883,6 +922,7 @@ bsd_init(void)
+ 
+ 		bsd_init_kprintf("calling setconf\n");
+ 		setconf();
++		kebab_bsd_mark(19);
+ #if CONFIG_NETBOOT
+ 		netboot = (mountroot == netboot_mountroot);
+ #endif
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 8bba078..7bfca65 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -183,7 +183,7 @@
+ 
+ #include "kern_exec_internal.h"
+ 
+-#include <CodeSignature/Entitlements.h>
++#include <CoreEntitlements/CoreEntitlements.h>
+ 
+ #include <mach/exclaves.h>
+ 
+diff --git a/bsd/kern/kern_memorystatus_freeze.c b/bsd/kern/kern_memorystatus_freeze.c
+index ec5af2b..464f374 100644
+--- a/bsd/kern/kern_memorystatus_freeze.c
++++ b/bsd/kern/kern_memorystatus_freeze.c
+@@ -133,7 +133,7 @@ SYSCTL_UINT(_kern, OID_AUTO, memorystatus_freeze_dynamic_thread_delay_enabled, C
+ #define FREEZE_APPS_IDLE_DELAY_MULTIPLIER_DEFAULT FREEZE_APPS_IDLE_DELAY_MULTIPLIER_FAST
+ unsigned int memorystatus_freeze_apps_idle_delay_multiplier = FREEZE_APPS_IDLE_DELAY_MULTIPLIER_DEFAULT;
+ 
+-#if (XNU_TARGET_OS_IOS && || XNU_TARGET_OS_WATCH
++#if XNU_TARGET_OS_IOS || XNU_TARGET_OS_WATCH
+ #define FREEZE_ENABLED_DEFAULT true
+ #else
+ #define FREEZE_ENABLED_DEFAULT false
+diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
+index 4435c16..665536f 100644
+--- a/bsd/kern/mach_loader.c
++++ b/bsd/kern/mach_loader.c
+@@ -511,8 +511,12 @@ load_machfile(
+ 
+ #if defined(__arm64__)
+ 	if (result->is_64bit_addr) {
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++		vm_map_set_page_shift(map, FOURK_PAGE_SHIFT);
++#else
+ 		/* enforce 16KB alignment of VM map entries */
+ 		vm_map_set_page_shift(map, SIXTEENK_PAGE_SHIFT);
++#endif
+ 	} else {
+ 		vm_map_set_page_shift(map, page_shift_user32);
+ 	}
+diff --git a/bsd/kern/makesyscalls.sh b/bsd/kern/makesyscalls.sh
+index 52992d4..140fed3 100755
+--- a/bsd/kern/makesyscalls.sh
++++ b/bsd/kern/makesyscalls.sh
+@@ -671,14 +671,14 @@ s/\$//g
+ 		}
+ 
+ 		printf("#if CONFIG_REQUIRES_U32_MUNGING\n") > sysent
+-		printf("\t{ \(sy_call_t *\)(void (*)(void))%s, %s, %s, %s, %s},",
++		printf("\t{ (sy_call_t *)(void (*)(void))%s, %s, %s, %s, %s},",
+ 				tempname, munge32, munge_ret, argssize, size32) > sysent
+ 		linesize = length(tempname) + length(munge32) + \
+ 			length(munge_ret) + length(argssize) + length(size32) + 28
+ 		align_comment(linesize, 88, sysent)
+ 		printf("/* %d = %s%s*/\n", syscall_num, funcname, additional_comments) > sysent
+ 		printf("#else\n") > sysent
+-		printf("\t{ \(sy_call_t *\)(void (*)(void))%s, %s, %s, %s},\n",
++		printf("\t{ (sy_call_t *)(void (*)(void))%s, %s, %s, %s},\n",
+ 				tempname, munge_ret, argssize, size32) > sysent
+ 		printf("#endif\n") > sysent
+ 		
+diff --git a/bsd/kern/source_pthread_bootstrap.c b/bsd/kern/source_pthread_bootstrap.c
+new file mode 100644
+index 0000000..86a48e9
+--- /dev/null
++++ b/bsd/kern/source_pthread_bootstrap.c
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#include <kern/startup.h>
++#include <kern/debug.h>
++#include <libkern/section_keywords.h>
++#include <mach/kmod.h>
++
++extern kern_return_t pthread_start(kmod_info_t *, void *);
++SECURITY_READ_ONLY_LATE(kern_return_t) source_pthread_status = KERN_FAILURE;
++
++static void
++source_pthread_bootstrap(void)
++{
++	static kmod_info_t info = {
++		.info_version = KMOD_INFO_VERSION,
++		.name = "source-libpthread",
++		.version = "519.120.4",
++	};
++	source_pthread_status = pthread_start(&info, NULL);
++	if (source_pthread_status != KERN_SUCCESS) {
++		panic("source libpthread registration failed: %d", source_pthread_status);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_SECOND, source_pthread_bootstrap);
+diff --git a/bsd/net/necp_client.c b/bsd/net/necp_client.c
+index 74562d8..c5d1f29 100644
+--- a/bsd/net/necp_client.c
++++ b/bsd/net/necp_client.c
+@@ -68,7 +68,7 @@
+ 
+ #include <os/refcnt.h>
+ 
+-#include <CodeSignature/Entitlements.h>
++#include <CoreEntitlements/CoreEntitlements.h>
+ 
+ #if SKYWALK
+ #include <skywalk/os_skywalk_private.h>
+diff --git a/bsd/sys/make_symbol_aliasing.sh b/bsd/sys/make_symbol_aliasing.sh
+index 24fb244..91b2cf5 100755
+--- a/bsd/sys/make_symbol_aliasing.sh
++++ b/bsd/sys/make_symbol_aliasing.sh
+@@ -34,7 +34,7 @@ fi
+ SDKROOT="$1"
+ OUTPUT="$2"
+ 
+-AVAILABILITY_PL="${SDKROOT}/${DRIVERKITROOT}/usr/local/libexec/availability.pl"
++AVAILABILITY_PL="${XNU_AVAILABILITY_PL:-${SDKROOT}/${DRIVERKITROOT}/usr/local/libexec/availability.pl}"
+ 
+ if [ ! -x "${AVAILABILITY_PL}" ] ; then
+     echo "Unable to locate ${AVAILABILITY_PL} (or not executable)" >&2
+diff --git a/config/MASTER b/config/MASTER
+index cbe6e15..abf9fe9 100644
+--- a/config/MASTER
++++ b/config/MASTER
+@@ -332,6 +332,8 @@ options		CONFIG_EXCLAVES			# <config_exclaves>
+ # Compile XNU with PPL support.
+ options   CONFIG_PMAP_PPL			# <config_pmap_ppl>
+ 
++options   CONFIG_APPLE_AMCC			# <apple_amcc>
++
+ options   NOS_ARM_ASM			# <nos_arm_asm>
+ options   NOS_ARM_PMAP			# <nos_arm_pmap>
+ 
+diff --git a/config/MASTER.arm64.bcm2837 b/config/MASTER.arm64.bcm2837
+index 77b9dfe..a185cf4 100644
+--- a/config/MASTER.arm64.bcm2837
++++ b/config/MASTER.arm64.bcm2837
+@@ -16,7 +16,7 @@
+ #  Standard Apple OS Configurations:
+ #  -------- ----- -- ---------------
+ #
+-#  KERNEL_BASE =    [ arm64 config_pmap_ppl xsmall msgb_small config_embedded config_requires_u32_munging ARM_EXTRAS_BASE ]
++#  KERNEL_BASE =    [ arm64 config_pmap_ppl nos_arm_asm nos_arm_pmap xsmall msgb_small config_embedded config_requires_u32_munging ARM_EXTRAS_BASE ]
+ #  KERNEL_RELEASE = [ KERNEL_BASE ]
+ #  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_ext_paniclog ]
+ #  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_ext_paniclog ]
+@@ -50,8 +50,8 @@
+ #  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
+ #  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp kperf ]
+ #  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
+-#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger sched_hygiene_debug config_iotrace]
+-#  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger sched_hygiene_debug config_iotrace]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger config_iotrace]
++#  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger config_iotrace]
+ #  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_service_port_info ]
+ #  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
+ #  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace ]
+diff --git a/config/MASTER.arm64.kebab b/config/MASTER.arm64.kebab
+new file mode 100644
+index 0000000..c788ec7
+--- /dev/null
++++ b/config/MASTER.arm64.kebab
+@@ -0,0 +1,100 @@
++#
++# Mach Operating System
++# Copyright (c) 1986 Carnegie-Mellon University
++# Copyright 2001-2018 Apple Inc.
++#
++# All rights reserved.  The CMU software License Agreement
++# specifies the terms and conditions for use and redistribution.
++#
++######################################################################
++#
++#  Master Apple configuration file (see the master machine independent
++#  configuration file for a description of the file format).
++#
++######################################################################
++#
++#  Standard Apple OS Configurations:
++#  -------- ----- -- ---------------
++#
++#  KERNEL_BASE =    [ arm64 config_pmap_ppl xsmall msgb_small config_embedded config_requires_u32_munging ARM_EXTRAS_BASE ]
++#  KERNEL_RELEASE = [ KERNEL_BASE ]
++#  KERNEL_DEV =     [ KERNEL_BASE development mach_assert config_xnupost proc_ref_debug config_ext_paniclog ]
++#  KERNEL_DEBUG =   [ KERNEL_BASE debug mach_assert config_xnupost config_waitq_stats config_workloop_debug config_ext_paniclog ]
++#  BSD_BASE =       [ mach_bsd psynch config_proc_uuid_policy config_personas ]
++#  BSD_RELEASE =    [ BSD_BASE no_printf_str no_kprintf_str secure_kernel ]
++#  BSD_DEV =        [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
++#  BSD_DEBUG =      [ BSD_BASE config_netboot config_imageboot config_coredump pgo config_vnguard ]
++#  FILESYS_BASE =   [ devfs fifo fs_compression config_protect config_mnt_rootsnap config_fse routefs namedstreams bindfs]
++#  FILESYS_RELEASE= [ FILESYS_BASE ]
++#  FILESYS_DEV =    [ FILESYS_BASE config_union_mounts fdesc ]
++#  FILESYS_DEBUG =  [ FILESYS_BASE config_union_mounts fdesc ]
++#  NFS_DEV =        [ nfsserver ]
++#  SKYWALK_BASE =   [ skywalk config_nexus_user_pipe config_nexus_kernel_pipe config_nexus_monitor config_nexus_flowswitch config_nexus_netif ]
++#  SKYWALK_RELEASE = [ SKYWALK_BASE ]
++#  SKYWALK_DEV =    [ SKYWALK_BASE ]
++#  SKYWALK_DEBUG =  [ SKYWALK_BASE ]
++#  NETWORKING =     [ inet bpfilter if_bridge traffic_mgt dummynet ah_all_crypto if_fake if_redirect ]
++#  NETWORKING_RELEASE = [ NETWORKING ]
++#  NETWORKING_DEV = [ NETWORKING_RELEASE packet_mangler if_headless kctl_test ]
++#  NETWORKING_DEBUG = [ NETWORKING_DEV ]
++#  VPN =            [ ipsec flow_divert necp content_filter ]
++#  PF =             [ pf ]
++#  MULTIPATH =      [ multipath mptcp ]
++#  IOKIT_BASE =     [ iokit iokitcpp no_kextd no_kernel_hid config_sleep ]
++#  IOKIT_RELEASE =  [ IOKIT_BASE ]
++#  IOKIT_DEV =      [ IOKIT_BASE iokitstats iotracking ]
++#  IOKIT_DEBUG =    [ IOKIT_BASE iokitstats iotracking]
++#  LIBKERN_BASE =   [ libkerncpp config_blocks config_kec_fips zlib crypto_sha2 ]
++#  LIBKERN_RELEASE =[ LIBKERN_BASE ]
++#  LIBKERN_DEV =    [ LIBKERN_BASE iotracking ]
++#  LIBKERN_DEBUG =  [ LIBKERN_BASE iotracking ]
++#  PERF_DBG_BASE =  [ mach_kdp config_serial_kdp kperf ]
++#  PERF_DBG_RELEASE=[ PERF_DBG_BASE ist_kdebug ]
++#  PERF_DBG_DEV =   [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger sched_hygiene_debug config_iotrace]
++#  PERF_DBG_DEBUG = [ PERF_DBG_BASE config_dtrace zleaks kdp_interactive_debugging alternate_debugger sched_hygiene_debug config_iotrace]
++#  MACH_BASE =      [ mach config_ecc_logging vc_progress_white importance_inheritance config_atm config_coalitions config_iosched config_library_validation config_sysdiagnose config_telemetry config_mach_bridge_recv_time config_quiesce_counter config_service_port_info ]
++#  MACH_RELEASE =   [ MACH_BASE config_skip_precise_user_kernel_time debugger_for_zone_info ]
++#  MACH_DEV =       [ MACH_BASE config_io_accounting importance_trace ]
++#  MACH_DEBUG =     [ MACH_BASE config_io_accounting importance_trace importance_debug ]
++#  SCHED_BASE =     [ config_sched_traditional config_sched_multiq config_sched_deferred_ast config_clutch config_taskwatch ]
++#  SCHED_RELEASE =  [ SCHED_BASE ]
++#  SCHED_DEV =      [ SCHED_BASE ]
++#  SCHED_DEBUG =    [ SCHED_BASE config_sched_grrr config_sched_proto ]
++#  VM_BASE =        [ vm_pressure_events jetsam freeze memorystatus config_code_decryption phantom_cache config_secluded_memory config_cs_validation_bitmap ]
++#  VM_RELEASE =     [ VM_BASE ]
++#  VM_DEV =         [ VM_BASE dynamic_codesigning ubsan_minimal pgzalloc ]
++#  VM_DEBUG =       [ VM_BASE dynamic_codesigning ubsan_minimal pgzalloc ]
++#  VM_KASAN =       [ VM_BASE dynamic_codesigning config_kasan config_ubsan config_kcov config_ksancov kernel_tagging kernel_tbi]
++#  SECURITY_BASE =     [ config_macf kernel_integrity config_secure_bsd_root ]
++#  SECURITY_RELEASE = [ SECURITY_BASE ]
++#  SECURITY_DEV =     [ SECURITY_BASE config_setuid config_kas_info ]
++#  SECURITY_DEBUG =   [ SECURITY_BASE config_setuid config_kas_info ]
++#  BASE =           [ MULTIPATH PF VPN ]
++#  RELEASE =        [ BASE KERNEL_RELEASE BSD_RELEASE FILESYS_RELEASE             SKYWALK_RELEASE NETWORKING_RELEASE IOKIT_RELEASE LIBKERN_RELEASE PERF_DBG_RELEASE MACH_RELEASE SCHED_RELEASE VM_RELEASE SECURITY_RELEASE ]
++#  DEVELOPMENT =    [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     NFS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_DEV     SECURITY_DEV     ]
++#  DEBUG =          [ BASE KERNEL_DEBUG   BSD_DEBUG   FILESYS_DEBUG               SKYWALK_DEBUG   NETWORKING_DEBUG   IOKIT_DEBUG   LIBKERN_DEBUG   PERF_DBG_DEBUG   MACH_DEBUG   SCHED_DEBUG   VM_DEBUG   SECURITY_DEBUG   ]
++#  KASAN =          [ BASE KERNEL_DEV     BSD_DEV     FILESYS_DEV     NFS_DEV     SKYWALK_DEV     NETWORKING_DEV     IOKIT_DEV     LIBKERN_DEV     PERF_DBG_DEV     MACH_DEV     SCHED_DEV     VM_KASAN   SECURITY_DEV     ]
++#
++######################################################################
++#
++machine		"arm64"						# <arm64>
++
++makeoptions	OSFMK_MACHINE = "arm64"				# <mach>
++
++options		COUNT_SYSCALLS		# count bsd system calls 	# <countcalls>
++options     TRASH_VFP_ON_SAVE   # <debug,trash_vfp>
++options		ALTERNATE_DEBUGGER	# <alternate_debugger>
++
++options   CONFIG_VNODES=1024		# <xsmall>
++
++options   CONFIG_FREEZE_SUSPENDED_MIN=4		# <xsmall>
++
++options	  CONFIG_MACH_APPROXIMATE_TIME
++
++options   CONFIG_KERNEL_INTEGRITY		# <kernel_integrity>
++options   CONFIG_UBSAN_MINIMAL		# <ubsan_minimal>
++options   CONFIG_KERNEL_TBI	# <kernel_tbi>
++options   CONFIG_KERNEL_TAGGING		# <kernel_tagging>
++
++options   NOS_ARM_ASM
++options   NOS_ARM_PMAP
+diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
+index 92142f7..1f810df 100644
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -69,6 +69,10 @@ extern void di_root_ramfile(IORegistryEntry * entry);
+ extern int IODTGetDefault(const char *key, void *infoAddr, unsigned int infoSize);
+ extern boolean_t cpuid_vmm_present(void);
+ 
++#if defined(__arm64__)
++extern int kebab_ufs_rootdev(dev_t *dev);
++#endif
++
+ #define ROUNDUP(a, b) (((a) + ((b) - 1)) & (~((b) - 1)))
+ 
+ #define IOPOLLED_COREFILE       (CONFIG_KDP_INTERACTIVE_DEBUGGING)
+@@ -691,6 +695,47 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 
+ 	int xchar, dchar;
+ 
++#if defined(__arm64__)
++	/*
++	 * kebab: rd=ufsroot0 names a BSD disk that does not publish an IOMedia.
++	 * Resolve it before the IOBSD wait below; that wait needs a timer timeout.
++	 * Band 0 shows the rootdev result: white entered, green returned a device,
++	 * red failed.  A failure panics so the panic screen prints the error code.
++	 */
++	{
++		extern uint64_t kebab_fb_va, kebab_fb_band;
++		int ufs_error;
++
++		if (kebab_fb_va != 0 && kebab_fb_band != 0) {
++			volatile uint32_t *p =
++			    (volatile uint32_t *)(kebab_fb_va + kebab_fb_band * 0);
++			for (uint64_t i = 0; i < kebab_fb_band / 4; i++) {
++				p[i] = 0xFFFF00FFu;
++			}
++			__asm__ volatile ("dsb sy" ::: "memory");
++		}
++		ufs_error = kebab_ufs_rootdev(root);
++		if (kebab_fb_va != 0 && kebab_fb_band != 0) {
++			volatile uint32_t *p =
++			    (volatile uint32_t *)(kebab_fb_va + kebab_fb_band * 0);
++			uint32_t color = ufs_error ? 0xFFFF0000u : 0xFF00FF00u;
++			for (uint64_t i = 0; i < kebab_fb_band / 4; i++) {
++				p[i] = color;
++			}
++			__asm__ volatile ("dsb sy" ::: "memory");
++		}
++		if (ufs_error != 0) {
++			panic("KEBAB UFS root: %d", ufs_error);
++		}
++		strlcpy(rootName, "ufsroot0", rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName,
++		    major(*root), minor(*root));
++		*oflags = 0;
++		return kIOReturnSuccess;
++	}
++#endif
++
++
+ 	// stall here for anyone matching on the IOBSD resource to finish (filesystems)
+ 	matching = IOService::serviceMatching(gIOResourcesKey);
+ 	assert(matching);
+@@ -720,6 +765,22 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+ 		rdBootVar[0] = 0;
+ 	}
+ 
++#if defined(__arm64__)
++	/* This BSD disk does not publish an IOMedia; rd= overrides root-matching. */
++	if (strcmp(rdBootVar, "ufsroot0") == 0) {
++		OSSafeReleaseNULL(matching);
++		int ufs_error = kebab_ufs_rootdev(root);
++		if (ufs_error) {
++			panic("IOFindBSDRoot: KEBAB UFS root %s unavailable: %d", rdBootVar, ufs_error);
++		}
++		strlcpy(rootName, rdBootVar, rootNameSize);
++		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
++		*oflags = 0;
++		service = NULL;
++		goto iofrootx;
++	}
++#endif
++
+ 	if ((regEntry = IORegistryEntry::fromPath( "/chosen", gIODTPlane ))) {
+ 		do {
+ 			di_root_ramfile(regEntry);
+diff --git a/libkern/c++/OSKext.cpp b/libkern/c++/OSKext.cpp
+index becc2f5..411850b 100644
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -73,6 +73,11 @@ extern "C" {
+ 
+ #include <libkern/OSKextLibPrivate.h>
+ #include <libkern/c++/OSKext.h>
++
++#if CONFIG_MACF
++extern "C" int mac_late;
++extern "C" __attribute__((used)) const uint32_t native_prelink_security_init_version = 1;
++#endif
+ #include <libkern/c++/OSLib.h>
+ 
+ #include <IOKit/IOLib.h>
+@@ -8448,6 +8453,43 @@ OSKext::start(bool startDependenciesFlag)
+ 		result = startfunc(kmod_info, kmodStartData);
+ 	}
+ 
++	/* An explicitly linked security initializer must run with its real
++	 * dependencies and constructors ready, before MAC policy lockdown.
++	 * It executes original component code; no policy result is supplied.
++	 */
++	{
++		OSObject *earlyInitProperty = getPropertyForHostArch("_NativePrelinkEarlySecurityInit");
++		if (result == KERN_SUCCESS && earlyInitProperty != NULL) {
++	#if CONFIG_MACF
++			OSNumber *earlyInit = OSDynamicCast(OSNumber, earlyInitProperty);
++			uintptr_t target = 0;
++			bool executable = false;
++			if (!earlyInit || !isPrelinked() || mac_late ||
++			    getPropertyForHostArch("AppleSecurityExtension") != kOSBooleanTrue ||
++			    __builtin_add_overflow((uintptr_t)earlyInit->unsigned64BitValue(),
++			    vm_kernel_slide, &target) || (target & 3)) {
++				panic("NativePrelink: invalid early security initializer or phase");
++			}
++			kernel_mach_header_t *header = (kernel_mach_header_t *)kmod_info->address;
++			for (kernel_segment_command_t *seg = firstsegfromheader(header);
++			    seg != NULL; seg = nextsegfromheader(header, seg)) {
++				if (seg->initprot == (VM_PROT_READ | VM_PROT_EXECUTE) &&
++				    !(seg->maxprot & VM_PROT_WRITE) && seg->vmsize >= 4 &&
++				    target >= seg->vmaddr && target - seg->vmaddr <= seg->vmsize - 4) {
++					executable = true;
++					break;
++				}
++			}
++			if (!executable) {
++				panic("NativePrelink: early security initializer outside module code");
++			}
++			((void (*)(void))target)();
++	#else
++			panic("NativePrelink: early security initializer requires MAC framework");
++	#endif
++		}
++	}
++
+ 	flags.starting = 0;
+ 
+ 	/* On success overlap the setting of started/starting. On failure just
+diff --git a/makedefs/MakeInc.def b/makedefs/MakeInc.def
+index c66add1..7a30b7f 100644
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -29,7 +29,7 @@ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else ifneq ($(findstring _host,$(RC_ProjectName)),)
+ SUPPORTED_ARM64_MACHINE_CONFIGS = NONE
+ else
+-SUPPORTED_ARM64_MACHINE_CONFIGS = BCM2837 T6000 T6020 T8101 T8103 T8112 VMAPPLE
++SUPPORTED_ARM64_MACHINE_CONFIGS = BCM2837 KEBAB T6000 T6020 T8101 T8103 T8112 VMAPPLE
+ 
+ endif
+ 
+@@ -63,6 +63,7 @@ MACHINE_FLAGS_ARM64_T6000 = -DARM64_BOARD_CONFIG_T6000			-mcpu=apple-a14
+ MACHINE_FLAGS_ARM64_T6020 = -DARM64_BOARD_CONFIG_T6020 			-mcpu=apple-a15
+ MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=armv8.5a
+ MACHINE_FLAGS_ARM64_BCM2837 = -DARM64_BOARD_CONFIG_BCM2837
++MACHINE_FLAGS_ARM64_KEBAB = -DARM64_BOARD_CONFIG_KEBAB -DKEBAB
+ 
+ 
+ #
+@@ -667,7 +668,7 @@ LDFLAGS_KERNEL_GEN = \
+ 	-Wl,-headerpad,152
+ 
+ # LDFLAGS_KERNEL_SDK	= -L$(SDKROOT)/usr/local/lib/kernel -lfirehose_kernel
+-LDFLAGS_KERNEL_SDK	= -L$(SDKROOT)/usr/local/lib/kernel -L$(SDKROOT)/usr/local/lib/kernel/platform
++LDFLAGS_KERNEL_SDK	= -L$(KERNEL_SDKROOT)/usr/local/lib/kernel -L$(KERNEL_SDKROOT)/usr/local/lib/kernel/platform
+ 
+ LDFLAGS_KERNEL_RELEASE	=
+ LDFLAGS_KERNEL_DEVELOPMENT =
+@@ -911,8 +912,8 @@ INCFLAGS_IMPORT	= $(patsubst %, -I$(OBJROOT)/EXPORT_HDRS/%, $(COMPONENT_IMPORT_L
+ INCFLAGS_EXTERN	= -I$(SRCROOT)/EXTERNAL_HEADERS
+ INCFLAGS_GEN	= -I$(SRCROOT)/$(COMPONENT) -I$(OBJROOT)/EXPORT_HDRS/$(COMPONENT)
+ INCFLAGS_LOCAL	= -I.
+-INCFLAGS_SDK	= -I$(SDKROOT)/usr/local/include/kernel
+-INCFLAGS_PLATFORM = -I$(SDKROOT)/$(KPINCDIR)/platform
++INCFLAGS_SDK	= -I$(KERNEL_SDKROOT)/usr/local/include/kernel -I$(KERNEL_SDKROOT)/usr/local/include
++INCFLAGS_PLATFORM = -I$(KERNEL_SDKROOT)/$(KPINCDIR)/platform
+ 
+ INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
+ 
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 8fe43b6..a2eceb5 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -341,11 +341,143 @@ arm_setup_pre_sign(void)
+  *		Function:		Runs on the boot CPU, once, on entry from iBoot.
+  */
+ 
++extern boolean_t kebab_kva_on;
++extern uint64_t kebab_fb_pa;
++
++/*
++ * KEBAB: one band per slot, drawn near the bottom of the panel.  Unlike
++ * kebab_bars() this never clears the screen, so a mark that writes past the
++ * mapped frame buffer cannot be confused with a crash.
++ */
++void
++kebab_mark(unsigned int slot)
++{
++	vm_offset_t pa = (vm_offset_t)kebab_fb_pa;
++	volatile unsigned int *fb;
++	if (pa == 0 || slot > 7) {
++		return;
++	}
++	fb = (volatile unsigned int *)(kebab_kva_on ? phystokv(pa) : pa);
++	/*
++	 * One 60x20 block per slot, inside the black gap between ladder bars 34
++	 * and 35 (rows 1912..1940).  Kept well inside the frame buffer pages the
++	 * stage ladder already proves are mapped.
++	 */
++	for (unsigned int r = 0; r < 20; r++) {
++		volatile unsigned int *row = fb + (1915 + r) * 1080 + 60 + slot * 120;
++		for (unsigned int c = 0; c < 60; c++) {
++			row[c] = 0xFFFFFFFF;
++		}
++	}
++}
++
++/*
++ * KEBAB: paint up to 8 bands near the bottom of the panel without clearing the
++ * stage bars.  Used to report a small code from C code that runs after the
++ * page tables are live.
++ */
++void
++kebab_bottom(unsigned int code)
++{
++	vm_offset_t pa = (vm_offset_t)kebab_fb_pa;
++	volatile unsigned int *fb;
++	if (pa == 0) {
++		return;
++	}
++	fb = (volatile unsigned int *)(kebab_kva_on ? phystokv(pa) : pa);
++	for (unsigned int b = 0; b < code && b < 8; b++) {
++		volatile unsigned int *row = fb + (2000 + b * 24) * 1080;
++		for (unsigned long i = 0; i < 10 * 1080; i++) {
++			row[i] = 0xFFFFFFFF;
++		}
++	}
++	/* no cache flush: the panel already shows these stores */
++}
++
++uint64_t kebab_fb_pa = 0x9C000000UL;
++
++/*
++ * KEBAB: encode a 4-bit value as four full-width bars at fixed rows near the
++ * bottom of the panel (bit0 at row 2250, then every 40 rows).  A set bit is
++ * white, a clear bit black, so one photo identifies the value exactly.
++ */
++void
++kebab_code(unsigned int value)
++{
++	vm_offset_t pa = (vm_offset_t)kebab_fb_pa;
++	volatile unsigned int *fb;
++	if (pa == 0) {
++		return;
++	}
++	fb = (volatile unsigned int *)(kebab_kva_on ? phystokv(pa) : pa);
++	for (unsigned int bit = 0; bit < 4; bit++) {
++		unsigned int on = (value >> bit) & 1u;
++		volatile unsigned int *row = fb + (2250 + bit * 40) * 1080;
++		for (unsigned int r = 0; r < 12; r++) {
++			for (unsigned int c = 0; c < 1080; c++) {
++				row[r * 1080 + c] = on ? 0xFFFFFFFFu : 0u;
++			}
++		}
++	}
++}
++
++/*
++ * KEBAB: the same ladder with a 16 px pitch and 6 px bands, so counts up to
++ * ~90 stay on the panel.  Used for the fine marks after the TTBR switch.
++ */
++void
++kebab_bars_compact(unsigned int count)
++{
++	vm_offset_t pa = (vm_offset_t)kebab_fb_pa;
++	volatile unsigned int *fb;
++	if (pa == 0) {
++		return;
++	}
++	fb = (volatile unsigned int *)(kebab_kva_on ? phystokv(pa) : pa);
++	for (unsigned long i = 0; i < 0x200000; i++) {
++		fb[i] = 0;
++	}
++	for (unsigned long b = 0; b < count; b++) {
++		volatile unsigned int *p = fb + b * 16 * 1080;
++		for (unsigned long i = 0; i < 6 * 1080; i++) {
++			p[i] = 0xFFFFFFFF;
++		}
++	}
++}
++
++void
++kebab_bars(unsigned int count)
++{
++	vm_offset_t pa = (vm_offset_t)kebab_fb_pa;
++	if (pa == 0) {
++		return;
++	}
++	volatile unsigned int *fb;
++	if (kebab_kva_on) {
++		fb = (volatile unsigned int *)phystokv(pa);
++	} else {
++		fb = (volatile unsigned int *)pa;
++	}
++	for (unsigned long i = 0; i < 0x200000; i++) {
++		fb[i] = 0;
++	}
++	for (unsigned long b = 0; b < count; b++) {
++		volatile unsigned int *p = fb + b * 56 * 1080;
++		for (unsigned long i = 0; i < 28 * 1080; i++) {
++			p[i] = 0xFFFFFFFF;
++		}
++	}
++	/* no cache flush: the panel already shows these stores */
++}
++
++char kebab_boot_args_copy[0x1000] __attribute__((aligned(0x1000)));
++
+ __startup_func
+ void
+ arm_init(
+ 	boot_args       *args)
+ {
++	kebab_bars(12);
+ 	unsigned int    maxmem;
+ 	uint32_t        memsize;
+ 	uint64_t        xmaxmem;
+@@ -354,14 +486,17 @@ arm_init(
+ 	unsigned int dt_entry_size = 0;
+ 
+ 	arm_setup_pre_sign();
++	kebab_bars(13);
+ 
+ 	arm_slide_rebase_and_sign_image();
++	kebab_bars(14);
+ 
+ 	/* If kernel integrity is supported, use a constant copy of the boot args. */
+ 	const_boot_args = *args;
+ 	BootArgs = args = &const_boot_args;
+ 
+ 	cpu_data_init(&BootCpuData);
++	kebab_bars(15);
+ #if defined(HAS_APPLE_PAC)
+ 	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
+ 	BootCpuData.rop_key = ml_default_rop_pid();
+@@ -369,6 +504,7 @@ arm_init(
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
++	kebab_bars(16);
+ 
+ #if __arm64__
+ 	configure_timer_apple_regs();
+@@ -377,6 +513,7 @@ arm_init(
+ 
+ 	configure_misc_apple_boot_args();
+ 	configure_misc_apple_regs(true);
++	kebab_bars(17);
+ 
+ #if (DEVELOPMENT || DEBUG)
+ 	unsigned long const *platform_stall_ptr = NULL;
+@@ -392,6 +529,7 @@ arm_init(
+ 	}
+ 
+ 	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_ARM_INIT);
++	kebab_bars(18);
+ 
+ 	chosen = NULL; // Force a re-lookup later on since VM addresses are not final at this point
+ 	dt_entry_size = 0;
+@@ -399,6 +537,10 @@ arm_init(
+ 
+ 
+ 	{
++		/* Native non-Apple 4K builds expose the hardware page size at any RAM size. */
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++		PAGE_SHIFT_CONST = ARM_PGSHIFT;
++#else
+ 		/*
+ 		 * Select the advertised kernel page size.
+ 		 */
+@@ -417,8 +559,14 @@ arm_init(
+ 			PAGE_SHIFT_CONST = ARM_PGSHIFT;
+ 		}
+ 
++#endif
++
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++		page_shift_user32 = ARM_PGSHIFT;
++#else
+ 		/* 32-bit apps always see 16KB page size */
+ 		page_shift_user32 = PAGE_MAX_SHIFT;
++#endif
+ #ifdef  APPLETYPHOON
+ 		if (PE_parse_boot_argn("cpus_defeatures", &cpus_defeatures, sizeof(cpus_defeatures))) {
+ 			if ((cpus_defeatures & 0xF) != 0) {
+@@ -430,6 +578,7 @@ arm_init(
+ #endif
+ 
+ 	ml_parse_cpu_topology();
++	kebab_bars(19);
+ 
+ 
+ 	master_cpu = ml_get_boot_cpu_number();
+@@ -450,6 +599,7 @@ arm_init(
+ 	thread->machine.CpuDatap = &BootCpuData;
+ 	thread->machine.pcpu_data_base = (vm_offset_t)0;
+ 	machine_set_current_thread(thread);
++	kebab_bars(20);
+ 
+ 	/*
+ 	 * Preemption is enabled for this thread so that it can lock mutexes without
+@@ -459,11 +609,13 @@ arm_init(
+ 	 */
+ 	thread->machine.preemption_count = 0;
+ 	cpu_bootstrap();
++	kebab_bars(21);
+ 
+ 	rtclock_early_init();
+ 
+ 	kernel_debug_string_early("kernel_startup_bootstrap");
+ 	kernel_startup_bootstrap();
++	kebab_bars(22);
+ 
+ 	/*
+ 	 * Initialize the timer callout world
+@@ -471,8 +623,10 @@ arm_init(
+ 	timer_call_init();
+ 
+ 	cpu_init();
++	kebab_bars(23);
+ 
+ 	processor_bootstrap();
++	kebab_bars(24);
+ 
+ 	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
+ 		xmaxmem = (uint64_t) maxmem * (1024 * 1024);
+@@ -520,6 +674,8 @@ arm_init(
+ #endif  /* __ARM_PAN_AVAILABLE__ */
+ 
+ 	arm_vm_init(xmaxmem, args);
++	kebab_bars(25);
++	kebab_code(10);
+ 
+ 	if (debug_boot_arg) {
+ 		patch_low_glo();
+@@ -527,13 +683,17 @@ arm_init(
+ 
+ #if __arm64__ && WITH_CLASSIC_S2R
+ 	sleep_token_buffer_init();
++		kebab_code(11);
+ #endif
+ 
+ 	PE_consistent_debug_inherit();
++	kebab_code(12);
+ 
+ 	/* Setup debugging output. */
+ 	const unsigned int serial_exists = serial_init();
++	kebab_code(13);
+ 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
++	kebab_code(14);
+ 	kprintf("kprintf initialized\n");
+ 
+ 	serialmode = 0;
+@@ -610,8 +770,10 @@ arm_init(
+ 	kptimer_curcpu_up();
+ #endif /* KPERF */
+ 
+-	PE_init_cpu();
+-	fiq_context_init(TRUE);
++	/* KEBAB: PE_init_cpu (pe_init_fiq) is skipped entirely for now. */
++	/* PE_init_cpu(); */
++	/* KEBAB: fiq_context_init is skipped until the GIC/FIQ path is ready. */
++	/* fiq_context_init(TRUE); */
+ 
+ 
+ #if HIBERNATION
+diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
+index 896a7c8..315ecea 100644
+--- a/osfmk/arm/commpage/commpage.c
++++ b/osfmk/arm/commpage/commpage.c
+@@ -185,8 +185,13 @@ commpage_populate(void)
+ #if __arm64__
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) page_shift_user32;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_32 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) page_shift_user32;
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
++	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) FOURK_PAGE_SHIFT;
++#else
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint8_t) SIXTEENK_PAGE_SHIFT;
+ 	*((uint8_t*)(_COMM_PAGE_USER_PAGE_SHIFT_64 + _COMM_PAGE_RO_OFFSET)) = (uint8_t) SIXTEENK_PAGE_SHIFT;
++#endif
+ #endif /* __arm64__ */
+ 
+ 	commpage_update_timebase();
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 7db00b6..cf49c19 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -84,8 +84,12 @@
+ 
+ #include <arm64/proc_reg.h>
+ #include <pexpert/arm64/boot.h>
++#if XNU_MONITOR_ANS2_SART
+ #include <arm64/ppl/sart.h>
++#endif
++#if XNU_MONITOR_UAT_PPL
+ #include <arm64/ppl/uat.h>
++#endif
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
+ #include <arm64/amcc_rorgn.h>
+@@ -883,6 +887,8 @@ PMAP_SUPPORT_PROTOTYPES(
+ 	vm_prot_t allow_mode,
+ 	int options), ARM_FORCE_FAST_FAULT_INDEX);
+ 
++MARK_AS_PMAP_TEXT static void pmap_phys_write_disable(vm_address_t va);
++
+ MARK_AS_PMAP_TEXT static boolean_t
+ arm_force_fast_fault_with_flush_range(
+ 	ppnum_t ppnum,
+@@ -2267,13 +2273,17 @@ pmap_bootstrap(
+ 	/**
+ 	 * Bootstrap any necessary UAT data structures and values needed from the device tree.
+ 	 */
++#if XNU_MONITOR_UAT_PPL
+ 	uat_bootstrap();
++#endif
+ 
+ 
+ 	/**
+ 	 * Bootstrap any necessary SART data structures and values needed from the device tree.
+ 	 */
++#if XNU_MONITOR_ANS2_SART
+ 	sart_bootstrap();
++#endif
+ 
+ 	/**
+ 	 * Don't make any assumptions about the alignment of avail_start before this
+@@ -4809,13 +4819,13 @@ pmap_page_protect_options_with_flush_range(
+ 		if (pvh_ptep_is_iommu(pte_p)) {
+ #if XNU_MONITOR
+ 			if (__improbable(pvh_flags & PVH_FLAG_LOCKDOWN_MASK)) {
+-				panic("pmap_page_protect: ppnum 0x%x locked down, cannot be owned by iommu %p, pve_p=%p",
+-				    ppnum, ptep_get_iommu(pte_p), pve_p);
++				panic("pmap_page_protect: ppnum 0x%x locked down, cannot be owned by iommu ptep %p, pve_p=%p",
++				    ppnum, pte_p, pve_p);
+ 			}
+ #endif
+ 			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
+-				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu %p, pve_p=%p",
+-				    ppnum, ptep_get_iommu(pte_p), pve_p);
++				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu ptep %p, pve_p=%p",
++				    ppnum, pte_p, pve_p);
+ 			}
+ 			goto protect_skip_pve_pass1;
+ 		}
+@@ -7053,7 +7063,9 @@ void
+ pmap_sync_page_attributes_phys(
+ 	ppnum_t pp)
+ {
+-	flush_dcache((vm_offset_t) (pp << PAGE_SHIFT), PAGE_SIZE, TRUE);
++	/* ptoa() widens before the shift: pp << PAGE_SHIFT is a 32-bit shift and drops the high bits of physical
++	 * addresses at or above 4 GiB (all of DRAM on boards whose memory starts there), which phystokv() then rejects. */
++	flush_dcache((vm_offset_t) ptoa(pp), PAGE_SIZE, TRUE);
+ }
+ 
+ #if CONFIG_COREDUMP
+@@ -12026,13 +12038,16 @@ pmap_unpin_kernel_pages(vm_offset_t kva __unused, size_t nbytes __unused)
+ #endif /* !XNU_MONITOR */
+ 
+ 
++#if PMAP_CS_PPL_MONITOR || PMAP_CS_INCLUDE_CODE_SIGNING
+ MARK_AS_PMAP_TEXT static inline void
+ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ {
+ #if XNU_MONITOR
+ 	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
+ #else
+-	pmap_ppl_lockdown_pages(kva, size, 0, ppl_writable);
++	(void)kva;
++	(void)size;
++	(void)ppl_writable;
+ #endif
+ }
+ 
+@@ -12042,10 +12057,14 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
+ #if XNU_MONITOR
+ 	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
+ #else
+-	pmap_ppl_unlockdown_pages(kva, size, 0, ppl_writable);
++	(void)kva;
++	(void)size;
++	(void)ppl_writable;
+ #endif
+ }
+ 
++#endif /* PMAP_CS_PPL_MONITOR || PMAP_CS_INCLUDE_CODE_SIGNING */
++
+ /**
+  * Perform basic validation checks on the destination only and
+  * corresponding offset/sizes prior to writing to a read only allocation.
+@@ -14943,3 +14962,12 @@ pmap_test_text_corruption_internal(pmap_paddr_t pa)
+ }
+ 
+ #endif /* DEVELOPMENT || DEBUG */
++
++#if SCHED_HYGIENE_DEBUG && (DEBUG || DEVELOPMENT)
++/* The public source omits the debug variant; check the urgent AST only. */
++bool
++pmap_pending_preemption(void)
++{
++	return _pmap_pending_preemption_real();
++}
++#endif /* SCHED_HYGIENE_DEBUG && (DEBUG || DEVELOPMENT) */
+diff --git a/osfmk/arm/pmap/pmap.h b/osfmk/arm/pmap/pmap.h
+index 5eb664c..3f59f6b 100644
+--- a/osfmk/arm/pmap/pmap.h
++++ b/osfmk/arm/pmap/pmap.h
+@@ -115,6 +115,11 @@
+  * Upper limit on how many pages can be consumed by bootstrap page tables
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
++#elif !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++/* Native 4 KiB: two roots plus up to seven L2 pages per 6 GiB mapping.
++ * The physical and virtual bases may each straddle an extra 1 GiB region.
++ */
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 16)
+ #else /* defined(ARM_LARGE_MEMORY) */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+@@ -473,7 +478,7 @@ struct pmap {
+ #if HAS_APPLE_PAC
+ 	bool disable_jop;
+ #else
+-	bool reserved10;
++	bool reserved13;
+ #endif /* HAS_APPLE_PAC */
+ 
+ 	bool reserved11;
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 985370e..bee79d6 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -32,6 +32,12 @@
+ #include <kern/assert.h>
+ #include <kern/misc_protos.h>
+ #include <kern/monotonic.h>
++
++extern void kebab_bars(unsigned int count);
++extern void kebab_bars_compact(unsigned int count);
++extern void kebab_code(unsigned int value);
++extern void kebab_mark(unsigned int slot);
++boolean_t kebab_kva_on = FALSE;
+ #include <mach/vm_types.h>
+ #include <mach/vm_param.h>
+ #include <vm/vm_kern.h>
+@@ -1839,6 +1845,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	real_phys_size = args->memSize + (shadow_ptop - shadow_pbase);
+ #else
+ 	real_phys_size = args->memSize;
++	kebab_bars(26);
+ #endif
+ 	/*
+ 	 * Ensure the physical region we specify for the VM to manage ends on a
+@@ -1919,6 +1926,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	}
+ 
+ 	boot_tte = (tt_entry_t *)&bootstrap_pagetables;
++	kebab_bars(27);
+ 	boot_ttep = kvtophys((vm_offset_t)boot_tte);
+ 
+ #if DEVELOPMENT || DEBUG
+@@ -1932,6 +1940,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		panic("BOOTSTRAP_TABLE_SIZE too small for memory config");
+ 	}
+ #endif
++	kebab_bars(28);
+ 
+ 	/*
+ 	 *  TTBR0 L1, TTBR0 L2 - 1:1 bootstrap mapping.
+@@ -1945,6 +1954,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 * to trampoline to KVA. this requires only 3 pages to stay resident.
+ 	 */
+ 	first_avail_phys = avail_start = args->topOfKernelData;
++	kebab_bars(29);
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
+ 	arm_replace_identity_map();
+@@ -1978,6 +1988,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 *   the so called physical aperture should be statically mapped
+ 	 */
+ 	init_ptpages(cpu_tte, gVirtBase, dynamic_memory_begin, TRUE, ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	kebab_bars(30);
+ 
+ #if defined(ARM_LARGE_MEMORY)
+ 	/*
+@@ -2023,6 +2034,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	segPLKLINKEDITB  = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__PLK_LINKEDIT", &segSizePLKLINKEDIT);
+ 	segLASTB         = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__LAST", &segSizeLAST);
+ 	segLASTDATACONSTB = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__LASTDATA_CONST", &segSizeLASTDATACONST);
++	kebab_bars(31);
+ 
+ 	sectHIBTEXTB     = (vm_offset_t) getsectdatafromheader(&_mh_execute_header, "__TEXT_EXEC", "__hib_text", &sectSizeHIBTEXT);
+ 	sectHIBDATACONSTB = (vm_offset_t) getsectdatafromheader(&_mh_execute_header, "__DATA_CONST", "__hib_const", &sectSizeHIBDATACONST);
+@@ -2030,6 +2042,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 	if (kernel_mach_header_is_in_fileset(&_mh_execute_header)) {
+ 		kernel_mach_header_t *kc_mh = PE_get_kc_header(KCKindPrimary);
++		kebab_bars(32);
+ 
+ 		// fileset has kext PLK_TEXT_EXEC under kernel collection TEXT_EXEC following kernel's LAST
+ 		segKCTEXTEXECB = (vm_offset_t) getsegdatafromheader(kc_mh,             "__TEXT_EXEC", &segSizeKCTEXTEXEC);
+@@ -2066,6 +2079,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		segPRELINKINFOB = (vm_offset_t) getsegdatafromheader(kc_mh,            "__PRELINK_INFO", &segSizePRELINKINFO);
+ 		segLINKB        = (vm_offset_t) getsegdatafromheader(kc_mh,            "__LINKEDIT", &segSizeLINK);
+ 	}
++	kebab_bars(33);
+ 
+ 	(void) PE_parse_boot_argn("use_contiguous_hint", &use_contiguous_hint, sizeof(use_contiguous_hint));
+ 	assert(segSizePRELINKTEXT < 0x03000000); /* 23355738 */
+@@ -2100,8 +2114,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 	vm_prelink_sdata = segPRELINKDATAB;
+ 	vm_prelink_edata = segPRELINKDATAB + segSizePRELINKDATA;
++	kebab_bars(34);
+ 
+ 	arm_vm_prot_init(args);
++	kebab_bars(35);
+ 
+ 	/*
+ 	 * Initialize the page tables for the low globals:
+@@ -2112,6 +2128,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	cpu_l1_tte = cpu_tte + ((va_l1 & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT);
+ 	cpu_l2_tte = ((tt_entry_t *) phystokv(((*cpu_l1_tte) & ARM_TTE_TABLE_MASK))) + ((va_l2 & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
+ 	ptpage_vaddr = alloc_ptpage(TRUE);
++	kebab_bars(36);
+ 	*cpu_l2_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | ARM_TTE_TABLE_PXN | ARM_TTE_TABLE_XN;
+ 	bzero((void *)ptpage_vaddr, ARM_PGBYTES);
+ 
+@@ -2132,6 +2149,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	 * With legacy 3 level table systems we never mapped more than a single L1 entry so this may be dead code
+ 	 */
+ 	init_ptpages(cpu_tte, dynamic_memory_begin, VM_MAX_KERNEL_ADDRESS, TRUE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
++	kebab_bars(37);
+ #endif
+ 
+ #if KASAN
+@@ -2148,17 +2166,47 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	arm_set_user_tbi();
+ 
+ 	arm_vm_physmap_init(args);
++	kebab_bars(38);
+ 	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
++	kebab_bars(39);
+ 
++#if XNU_MONITOR
+ 	ml_enable_monitor();
++#endif
+ 
+-	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
+-
++	/*
++	 * KEBAB debug: do NOT invalidate TTBR0 yet.  The frame buffer lives below
++	 * gPhysBase, so phystokv() panics on it ("illegal PA") and the kernel pmap
++	 * does not map it either; keeping the bootstrap V=P map in TTBR0 lets the
++	 * bring-up markers keep painting by physical address.  Restore the
++	 * upstream set_mmu_ttb(invalid_ttep) once bring-up is done.
++	 */
++	/* set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK); */
++	kebab_code(1);
+ 	flush_mmu_tlb();
++	kebab_code(2);
+ 	kva_active = TRUE;
++	kebab_code(3);
+ 	// global table pointers may need to be different due to physical aperture remapping
+ 	cpu_tte = (tt_entry_t*)(phystokv(cpu_ttep));
++	kebab_code(2);
+ 	invalid_tte = (tt_entry_t*)(phystokv(invalid_ttep));
++	kebab_code(3);
++	{
++		unsigned int code = 0;
++		if (cpu_ttep == 0 || invalid_ttep == 0) {
++			code |= 4;
++		}
++		if (cpu_ttep < gPhysBase || (cpu_ttep - gPhysBase) >= real_phys_size) {
++			code |= 1;
++		}
++		if (invalid_ttep < gPhysBase || (invalid_ttep - gPhysBase) >= real_phys_size) {
++			code |= 2;
++		}
++		if (code != 0) {
++			kebab_code(7);
++		}
++	}
+ 
+ 	// From here on out, we're off the bootstrap translation tables.
+ 
+@@ -2190,6 +2238,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 
+ 	/* Calculate the number of pages that belong to the kernelcache. */
+ 	vm_page_kernelcache_count = (unsigned int) (atop_64(arm_vm_kernelcache_phys_end - arm_vm_kernelcache_phys_start));
++	kebab_code(4);
+ 
+ 	if (arm_vm_auxkc_init()) {
+ 		if (segLOWESTROAuxKC < segLOWESTRO) {
+@@ -2207,6 +2256,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		flush_mmu_tlb();
+ 	}
+ 
++	kebab_code(5);
+ 	sane_size = mem_size - (avail_start - gPhysBase);
+ 	max_mem = mem_size;
+ 	vm_kernel_slid_base = segLOWESTTEXT;
+@@ -2223,6 +2273,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 		vm_kernel_slid_top = vm_prelink_einfo;
+ 	}
+ 
++	kebab_code(6);
+ 	dynamic_memory_begin = ROUND_TWIG(dynamic_memory_begin);
+ #if defined(KERNEL_INTEGRITY_CTRR) && defined(CONFIG_XNUPOST)
+ 	// reserve a 32MB region without permission overrides to use later for a CTRR unit test
+@@ -2251,7 +2302,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+     }
+ #endif
+ #endif
++	kebab_code(7);
+ 	pmap_bootstrap(dynamic_memory_begin);
++	kebab_code(8);
+ 
+ 	disable_preemption();
+ 
+@@ -2377,6 +2430,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ #endif
+ 	first_avail = avail_start;
+ 	patch_low_glo_static_region(args->topOfKernelData, avail_start - args->topOfKernelData);
++	kebab_code(9);
+ 	enable_preemption();
+ }
+ 
+diff --git a/osfmk/arm64/caches_asm.s b/osfmk/arm64/caches_asm.s
+index f2c2a00..385f3ab 100644
+--- a/osfmk/arm64/caches_asm.s
++++ b/osfmk/arm64/caches_asm.s
+@@ -276,6 +276,10 @@ L_cpudr_loop:
+  */
+ 	.text
+ 	.align 2
++#if !defined(APPLE_ARM64_ARCH_FAMILY)
++	.globl EXT(CleanPoC_DcacheRegion_Force_nopreempt_nohid)
++LEXT(CleanPoC_DcacheRegion_Force_nopreempt_nohid)
++#endif
+ LEXT(CleanPoC_DcacheRegion_internal)
+ 	#define CLINE_FLUSH_STRIDE MMU_CLINE
+ 
+diff --git a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
+index 8800687..cfc311d 100644
+--- a/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
++++ b/osfmk/arm64/corecrypto/arm64_isa_compatibility.h
+@@ -37,7 +37,7 @@
+ // #include <Availability.h>
+ #include <sys/cdefs.h>
+ 
+-#if defined(__clang__) && ((defined(__apple_build_version__) && __apple_build_version__ > 5010000))
++#if defined(__clang__) && (!defined(__apple_build_version__) || __apple_build_version__ > 5010000)
+ #define __USES_V_CRYPTO_INTRINSICS 1
+ #else
+ #define __USES_V_CRYPTO_INTRINSICS 0
+diff --git a/osfmk/arm64/genassym.c b/osfmk/arm64/genassym.c
+index b84032a..b53650f 100644
+--- a/osfmk/arm64/genassym.c
++++ b/osfmk/arm64/genassym.c
+@@ -270,6 +270,7 @@ main(int     argc,
+ 
+ 
+ 	DECLARE("PGBYTES", ARM_PGBYTES);
++	DECLARE("BOOTSTRAP_TABLE_BYTES", BOOTSTRAP_TABLE_SIZE);
+ 	DECLARE("PGSHIFT", ARM_PGSHIFT);
+ 
+ 	DECLARE("VM_MIN_KERNEL_ADDRESS", VM_MIN_KERNEL_ADDRESS);
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 70c5623..ef4fb85 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -203,6 +203,14 @@
+ /* D-Cache. */
+ #define MMU_CLINE   6
+ 
++#elif defined (KEBAB) /* OnePlus 8T / SM8250: Cortex-A77 + A55 */
++
++/* I-Cache. */
++#define MMU_I_CLINE 6
++
++/* D-Cache. */
++#define MMU_CLINE   6
++
+ #elif defined (VMAPPLE)
+ 
+ /* I-Cache. */
+diff --git a/osfmk/arm64/sptm/pmap/pmap.c b/osfmk/arm64/sptm/pmap/pmap.c
+index 5e8d9cf..c79e02d 100644
+--- a/osfmk/arm64/sptm/pmap/pmap.c
++++ b/osfmk/arm64/sptm/pmap/pmap.c
+@@ -6445,7 +6445,9 @@ void
+ pmap_sync_page_attributes_phys(
+ 	ppnum_t pp)
+ {
+-	flush_dcache((vm_offset_t) (pp << PAGE_SHIFT), PAGE_SIZE, TRUE);
++	/* ptoa() widens before the shift: pp << PAGE_SHIFT is a 32-bit shift and drops the high bits of physical
++	 * addresses at or above 4 GiB (all of DRAM on boards whose memory starts there), which phystokv() then rejects. */
++	flush_dcache((vm_offset_t) ptoa(pp), PAGE_SIZE, TRUE);
+ }
+ 
+ #if CONFIG_COREDUMP
+diff --git a/osfmk/arm64/sptm/pmap/pmap.h b/osfmk/arm64/sptm/pmap/pmap.h
+index be65ca6..210b988 100644
+--- a/osfmk/arm64/sptm/pmap/pmap.h
++++ b/osfmk/arm64/sptm/pmap/pmap.h
+@@ -113,7 +113,8 @@
+  */
+ #define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #else /* defined(ARM_LARGE_MEMORY) */
+-#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 8)
++/* KEBAB: a 3 GiB window at 4K needs 7 L2 tables (6 pages of pool are not enough). */
++#define BOOTSTRAP_TABLE_SIZE (ARM_PGBYTES * 34)
+ #endif /* defined(ARM_LARGE_MEMORY) */
+ 
+ typedef uint64_t tt_entry_t; /* translation table entry type */
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+index d4909c7..0fe993c 100644
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -33,9 +33,77 @@
+ #include <pexpert/arm64/board_config.h>
+ #include <mach_assert.h>
+ #include <machine/asm.h>
++#if defined(APPLE_ARM64_ARCH_FAMILY)
+ #include <arm64/tunables/tunables.s>
++#endif
+ #include <arm64/exception_asm.h>
+ 
++/*
++ * KEBAB stage bars: black screen with \n white bars at the top, 128 px apart.
++ * Counting the bars is unambiguous, unlike naming a full-screen colour.
++ */
++.macro KEBAB_STAGE n
++	adrp	x9, EXT(kebab_fb_pa)@page
++	add	x9, x9, EXT(kebab_fb_pa)@pageoff
++	ldr	x9, [x9]
++	cbz	x9, 9f				// no frame buffer: nothing to draw
++	mov	w10, #0x0000
++	mov	x11, #0x200000
++1:	str	w10, [x9], #4
++	subs	x11, x11, #1
++	b.ne	1b
++	movz	x14, #0x7000
++	movk	w14, #0x0008, lsl #16			// 128 rows * 1080 px * 4
++	mov	x12, #0
++2:	cmp	x12, #\n
++	b.hs	4f
++	adrp	x9, EXT(kebab_fb_pa)@page
++	add	x9, x9, EXT(kebab_fb_pa)@pageoff
++	ldr	x9, [x9]
++	madd	x9, x12, x14, x9
++	mov	w10, #0xFFFF
++	movk	w10, #0xFFFF, lsl #16
++	mov	x11, #0x0E00
++	movk	x11, #0x0001, lsl #16			// 64 rows * 1080 px
++3:	str	w10, [x9], #4
++	subs	x11, x11, #1
++	b.ne	3b
++	add	x12, x12, #1
++	b	2b
++4:
++9:
++.endm
++
++/*
++ * KEBAB bars with a runtime count in x0 (clobbers x0, x9-x14).  Used to encode
++ * boot_args.memSize: the screen shows 1 + (memSize >> 30) bars.
++ */
++.macro KEBAB_BARS_DYN
++	movz	x9, #0x9C00, lsl #16
++	mov	w10, #0x0000
++	mov	x11, #0x200000
++1:	str	w10, [x9], #4
++	subs	x11, x11, #1
++	b.ne	1b
++	movz	x14, #0x7000
++	movk	w14, #0x0008, lsl #16
++	mov	x12, #0
++2:	cmp	x12, x0
++	b.hs	4f
++	movz	x9, #0x9C00, lsl #16
++	madd	x9, x12, x14, x9
++	mov	w10, #0xFFFF
++	movk	w10, #0xFFFF, lsl #16
++	mov	x11, #0x0E00
++	movk	x11, #0x0001, lsl #16
++3:	str	w10, [x9], #4
++	subs	x11, x11, #1
++	b.ne	3b
++	add	x12, x12, #1
++	b	2b
++4:
++.endm
++
+ #if __ARM_KERNEL_PROTECT__
+ #include <arm/pmap.h>
+ #endif /* __ARM_KERNEL_PROTECT__ */
+@@ -129,6 +197,16 @@ LEXT(reset_vector)
+ 	// Unlock the core for debugging
+ 	msr		OSLAR_EL1, xzr
+ 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
++	/* KEBAB: x0==0 red band, x0!=0 green band at the physical frame buffer. */
++	mov	x9, #0x9C000000
++	mov	w10, #0xFFFF0000
++	cbnz	x0, 1f
++	b	2f
++1:	mov	w10, #0xFF00FF00
++2:	mov	x11, #0x4000
++3:	str	w10, [x9], #4
++	subs	x11, x11, #4
++	b.ne	3b
+ 
+ #if !(defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR))
+ 	// Set low reset vector before attempting any loads
+@@ -222,6 +300,17 @@ LEXT(ResetHandlerData)
+ 	.align	3
+ 	.globl EXT(_start)
+ LEXT(_start)
++	/* KEBAB: remember the frame buffer the loader handed us. */
++	adrp	x9, EXT(kebab_fb_pa)@page
++	add	x9, x9, EXT(kebab_fb_pa)@pageoff
++	ldr	x10, [x0, #0x28]			// boot_args.Video.v_baseAddr
++	lsr	x11, x10, #32
++	cbnz	x11, 2f				// not a 32-bit physical address: no frame buffer
++	cbnz	x10, 1f
++2:	mov	x10, #0				// markers stay silent without a frame buffer
++1:	str	x10, [x9]
++	/* KEBAB: kernel entry reached. */
++	KEBAB_STAGE 1
+ 	b	EXT(start_first_cpu)
+ 
+ 
+@@ -303,6 +392,7 @@ start_cpu:
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+ 	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
+ 	MSR_VBAR_EL1_X0
++
+ #endif /* defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) */
+ 
+ 	// x20 set to BootArgs phys address
+@@ -365,7 +455,7 @@ start_cpu:
+ 	and		$3,	$0, #(ARM_TT_L1_INDEX_MASK)
+ 	lsr		$3, $3, #(ARM_TT_L1_SHIFT)			// Get index in L1 table for L2 table
+ 	lsl		$3, $3, #(TTE_SHIFT)				// Convert index into pointer offset
+-	add		$3, $1, $3							// Get L1 entry pointer
++	add		$3, $1, $3		// Get L1 entry pointer
+ 	mov		$4, #(ARM_TTE_BOOT_TABLE)			// Get L1 table entry template
+ 	and		$5, $2, #(ARM_TTE_TABLE_MASK)		// Get address bits of L2 table
+ 	orr		$5, $4, $5 							// Create table entry for L2 table
+@@ -390,7 +480,7 @@ start_cpu:
+ 	and		$4,	$0, #(ARM_TT_L2_INDEX_MASK)
+ 	lsr		$4, $4, #(ARM_TTE_BLOCK_L2_SHIFT)	// Get index in L2 table for block entry
+ 	lsl		$4, $4, #(TTE_SHIFT)				// Convert index into pointer offset
+-	add		$4, $2, $4							// Get L2 entry pointer
++	add		$4, $2, $4		// Get L2 entry pointer
+ 	mov		$5, #(ARM_TTE_BOOT_BLOCK)			// Get L2 block entry template
+ 	and		$6, $1, #(ARM_TTE_BLOCK_L2_MASK)	// Get address bits of block mapping
+ 	orr		$6, $5, $6
+@@ -424,6 +514,10 @@ start_cpu:
+ 
+ 	/* allocate an L2 table */
+ 3:	add	$4, $4, PGBYTES
++	/* Refuse before a new table can overwrite adjacent kernel globals. */
++	add $6, x25, #(BOOTSTRAP_TABLE_BYTES >> 12), lsl #12
++	cmp $4, $6
++	b.hs Lbootstrap_tables_exhausted
+ 
+ 	/* create_l1_table_entry(virt_base, L1 table, L2 table, scratch1, scratch2, scratch3) */
+ 	create_l1_table_entry	$0, $3, $4, $6, $7, $8
+@@ -457,6 +551,8 @@ start_cpu:
+ 	.align 2
+ 	.globl EXT(start_first_cpu)
+ LEXT(start_first_cpu)
++	/* KEBAB: start_first_cpu. */
++	KEBAB_STAGE 2
+ 
+ 	// Unlock the core for debugging
+ 	msr		OSLAR_EL1, xzr
+@@ -475,6 +571,37 @@ LEXT(start_first_cpu)
+ 	ldr		x22, [x20, BA_VIRT_BASE]			// Get the kernel virt base
+ 	ldr		x23, [x20, BA_PHYS_BASE]			// Get the kernel phys base
+ 	ldr		x24, [x20, BA_MEM_SIZE]				// Get the physical memory size
++	/*
++	 * KEBAB: copy boot_args into the kernel window before the MMU is on.
++	 * The old firmware may place them outside the bootstrap mapping.
++	 */
++	adrp	x5, EXT(kebab_boot_args_copy)@page
++	add	x5, x5, EXT(kebab_boot_args_copy)@pageoff
++	add	x5, x5, x22
++	sub	x5, x5, x23
++	sub	x5, x5, x22
++	add	x5, x5, x23
++	mov	x6, x5
++	mov	x2, x20
++	mov	x3, #0x1000
++1:	ldrb	w4, [x2], #1
++	strb	w4, [x5], #1
++	subs	x3, x3, #1
++	b.ne	1b
++	mov	x20, x6
++	/*
++	 * KEBAB: pin the virtual base to the link address and the physical base to
++	 * the address the kernel was actually loaded at.  The bootloader pair is
++	 * what the bootstrap mapping and the arm_init KVA conversion use, and a
++	 * mismatch there leaves the return address outside the mapped window.
++	 */
++	adrp	x0, EXT(_mh_execute_header)@page
++	add	x0, x0, EXT(_mh_execute_header)@pageoff
++	mov	x23, x0
++	MOV64	x22, VM_KERNEL_LINK_ADDRESS
++	/* KEBAB: boot_args copied. */
++	KEBAB_STAGE 3
++
+ 	adrp	x25, EXT(bootstrap_pagetables)@page	// Get the start of the page tables
+ 	ldr		x26, [x20, BA_BOOT_FLAGS]			// Get the kernel boot flags
+ 
+@@ -507,12 +634,6 @@ LEXT(start_first_cpu)
+ 	msr		SPSel, #0							// Set SP_EL0 to interrupt stack
+ 	mov		sp, x0
+ 
+-	// Load address to the C init routine into link register
+-	adrp	lr, EXT(arm_init)@page
+-	add		lr, lr, EXT(arm_init)@pageoff
+-	add		lr, lr, x22							// Convert to KVA
+-	sub		lr, lr, x23
+-
+ 	/*
+ 	 * Set up the bootstrap page tables with a single block entry for the V=P
+ 	 * mapping, a single block entry for the trampolined kernel address (KVA),
+@@ -526,14 +647,16 @@ LEXT(start_first_cpu)
+ 	// Invalidate all entries in the bootstrap page tables
+ 	mov		x0, #(ARM_TTE_EMPTY)				// Load invalid entry template
+ 	mov		x1, x25								// Start at V=P pagetable root
+-	mov		x2, #(TTE_PGENTRIES)				// Load number of entries per page
+-	lsl		x2, x2, #2							// Shift by 2 for num entries on 4 pages
++	mov		x2, #(BOOTSTRAP_TABLE_BYTES / ARM_PGBYTES)
++	lsl		x2, x2, #(ARM_PGSHIFT - TTE_SHIFT) // Clear the whole reserved pool
+ 
+ Linvalidate_bootstrap:							// do {
+ 	str		x0, [x1], #(1 << TTE_SHIFT)			//   Invalidate and advance
+ 	subs	x2, x2, #1							//   entries--
+ 	b.ne	Linvalidate_bootstrap				// } while (entries != 0)
+ 
++	KEBAB_STAGE 4
++
+ 	/*
+ 	 * In order to reclaim memory on targets where TZ0 (or some other entity)
+ 	 * must be located at the base of memory, iBoot may set the virtual and
+@@ -575,6 +698,16 @@ Lkernelcache_base_found:
+ 	add		x22, x22, x18
+ 	add		x23, x23, x18
+ 
++	/*
++	 * KEBAB: the virtual base is a build-time constant, and the physical base
++	 * is wherever the mach header was actually placed.  boot_args cannot be
++	 * trusted for this pair: on QEMU virt virtBase is the __PRELINK_TEXT
++	 * segment and physBase already equals the header's PA, so the slide above
++	 * is zero and x22 would keep the wrong value.
++	 */
++	MOV64	x22, VM_KERNEL_LINK_ADDRESS
++	mov		x23, x0
++
+ 	/*
+ 	 * x0  - V=P virtual cursor
+ 	 * x4  - V=P physical cursor
+@@ -585,6 +718,7 @@ Lkernelcache_base_found:
+ 	mov		x14, x22
+ 	mov		x15, x23
+ 
++
+ 	/*
+ 	 * Allocate L1 tables
+ 	 * x1 - V=P L1 page
+@@ -607,13 +741,79 @@ Lkernelcache_base_found:
+ 	/* create_bootstrap_mapping(vbase, pbase, num_ents, L1 table, freeptr) */
+ 	create_bootstrap_mapping x0,  x4,  x5, x1, x2, x6, x10, x11, x12, x13
+ 
++	/*
++	 * KEBAB debug: identity-map the framebuffer's blocks as device so the
++	 * stage markers written after the MMU is enabled stay visible.  The
++	 * framebuffer usually sits in a 1 GiB region the kernel window does not
++	 * cover, so allocate an L2 table for it when the L1 entry is missing.
++	 */
++	movz	x6, #0x9C00, lsl #16
++	and	x7, x6, #(ARM_TT_L1_INDEX_MASK)
++	lsr	x7, x7, #(ARM_TT_L1_SHIFT)
++	ldr	x8, [x25, x7, lsl #3]
++	and	x13, x8, #3
++	cmp	x13, #3
++	b.eq	Lkebab_fb_have_l2
++	/* allocate and clear a fresh L2 table from the bootstrap pool */
++	mov	x8, x2
++	add	x2, x2, #PGBYTES
++	mov	x9, x8
++	mov	x13, #512
++Lkebab_fb_clear:
++	str	xzr, [x9], #8
++	subs	x13, x13, #1
++	b.ne	Lkebab_fb_clear
++	mov	x9, #(ARM_TTE_BOOT_TABLE)
++	and	x10, x8, #(ARM_TTE_TABLE_MASK)
++	orr	x9, x9, x10
++	str	x9, [x25, x7, lsl #3]
++	dsb	ish
++Lkebab_fb_have_l2:
++	and	x8, x8, #(ARM_TTE_TABLE_MASK)
++	and	x9, x6, #(ARM_TT_L2_INDEX_MASK)
++	lsr	x9, x9, #(ARM_TT_L2_SHIFT)
++	mov	x10, #0x605
++	mov	x12, #8
++Lkebab_fb_map:
++	and	x11, x6, #(ARM_TTE_BLOCK_L2_MASK)
++	orr	x11, x10, x11
++	str	x11, [x8, x9, lsl #3]
++	add	x6, x6, #0x200000
++	add	x9, x9, #1
++	subs	x12, x12, #1
++	b.ne	Lkebab_fb_map
++	dsb	ish
++
++	/*
++	 * KEBAB: no stage marker here.  KEBAB_STAGE uses x14 as the band stride,
++	 * and x14 is the KVA virtual cursor the mapping below needs; a marker
++	 * here made the KVA mapping write its L1 entry at index 0.
++	 */
+ 	/* Setup the KVA bootstrap mapping */
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
++
++	/* KEBAB: bootstrap mappings created. */
++	KEBAB_STAGE 5
++
++	b Lbootstrap_tables_ready
++Lbootstrap_tables_exhausted:
++	/* KEBAB: white screen = bootstrap page table pool exhausted (MMU off). */
++	movz	x9, #0x9C00, lsl #16
++	mov	w10, #0xFFFF
++	movk	w10, #0xFFFF, lsl #16
++	mov	x11, #0x200000
++1:	str	w10, [x9], #4
++	subs	x11, x11, #1
++	b.ne	1b
++2:	b	2b
++Lbootstrap_tables_ready:
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 
++	KEBAB_STAGE 6
++
+ 
+ 	b		common_start
+ 
+@@ -647,6 +847,8 @@ common_start:
+ 	ldr		x1, [x0, SR_RESTORE_TCR_EL1]
+ 	MSR_TCR_EL1_X1
+ 
++	KEBAB_STAGE 7
++
+ 	/* Set up translation table base registers.
+ 	 *	TTBR0 - V=P table @ top of kernel
+ 	 *	TTBR1 - KVA table @ top of kernel + 1 page
+@@ -694,14 +896,16 @@ common_start:
+ 	tlbi	vmalle1
+ 	dsb		ish
+ 
++	KEBAB_STAGE 8
+ 
+-#if defined(BCM2837)
++
++#if defined(BCM2837) && (!defined(XNU_NATIVE_ARCH_TIMER) || !XNU_NATIVE_ARCH_TIMER)
+ 	// Setup timer interrupt routing; must be done before MMU is enabled
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
+ 	and		x15, x15, #0xFF						// CPU number is in MPIDR Affinity Level 0
+-	mov		x0, #0x4000
++	mov		x0, #0x1000
+ 	lsl		x0, x0, #16
+-	add		x0, x0, #0x0040						// x0: 0x4000004X Core Timers interrupt control
++	add		x0, x0, #0x0040						// x0: 0x1000004X Core Timers interrupt control
+ 	add		x0, x0, x15, lsl #2
+ 	mov		w1, #0xF0 						// x1: 0xF0 	  Route to Core FIQs
+ 	str		w1, [x0]
+@@ -745,6 +949,66 @@ common_start:
+ 1:
+ 	MSR_VBAR_EL1_X0
+ 
++	KEBAB_STAGE 9
++
++	/*
++	 * KEBAB diagnostic code (0-3 bands at the bottom, MMU still off):
++	 *   0 - the KVA L1 entry for x22 is not a table (mapping missing)
++	 *   1 - L1 is a table, but the L2 entry for x22 is not a 2 MiB block
++	 *   2 - L2 block exists but its PA is not x23's block
++	 *   3 - the mapping arm_init needs is complete
++	 */
++	and	x9, x22, #(ARM_TT_L1_INDEX_MASK)
++	lsr	x9, x9, #(ARM_TT_L1_SHIFT)
++	ldr	x10, [x3, x9, lsl #3]
++	and	x11, x10, #3
++	mov	x15, #0
++	cmp	x11, #3
++	b.ne	Lkebab_diag_done
++	and	x10, x10, #(ARM_TTE_TABLE_MASK)
++	and	x9, x22, #(ARM_TT_L2_INDEX_MASK)
++	lsr	x9, x9, #(ARM_TT_L2_SHIFT)
++	ldr	x12, [x10, x9, lsl #3]
++	mov	x15, #1
++	and	x13, x12, #3
++	cmp	x13, #1
++	b.ne	Lkebab_diag_done
++	mov	x15, #2
++	and	x13, x12, #(ARM_TTE_BLOCK_L2_MASK)
++	and	x14, x23, #(ARM_TTE_BLOCK_L2_MASK)
++	cmp	x13, x14
++	b.ne	Lkebab_diag_done
++	mov	x15, #3
++Lkebab_diag_done:
++
++	/* paint x15 bands from row 2000, 24 px apart, 10 rows tall */
++	adrp	x9, EXT(kebab_fb_pa)@page
++	add	x9, x9, EXT(kebab_fb_pa)@pageoff
++	ldr	x9, [x9]
++	mov	x10, #2000
++	mov	x11, #1080
++	mul	x10, x10, x11
++	add	x9, x9, x10, lsl #2
++	mov	x13, #0
++Lkebab_diag_loop:
++	cmp	x13, x15
++	b.hs	Lkebab_kva_ok
++	mov	w10, #0xFFFF
++	movk	w10, #0xFFFF, lsl #16
++	mov	x11, #1080
++	lsl	x11, x11, #3
++Lkebab_diag_row:
++	str	w10, [x9], #4
++	subs	x11, x11, #1
++	b.ne	Lkebab_diag_row
++	mov	x10, #14
++	mov	x11, #1080
++	mul	x10, x10, x11
++	add	x9, x9, x10, lsl #2
++	add	x13, x13, #1
++	b	Lkebab_diag_loop
++Lkebab_kva_ok:
++
+ #if HAS_APPLE_PAC
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+@@ -754,6 +1018,23 @@ common_start:
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
+ 
++	/*
++	 * KEBAB: the instruction after the isb only executes if the identity
++	 * fetch through TTBR0 works.  Drop the MMU again to paint the marker
++	 * with physical addresses, then re-enable it.
++	 */
++	mrs	x9, sctlr_el1
++	bic	x9, x9, #1
++	msr	sctlr_el1, x9
++	isb
++
++	KEBAB_STAGE 10
++
++	mrs	x9, sctlr_el1
++	orr	x9, x9, #1
++	msr	sctlr_el1, x9
++	isb
++
+ #if !VMAPPLE
+ 	MOV64   x1, SCTLR_EL1_DEFAULT
+ 	cmp		x0, x1
+@@ -783,10 +1064,13 @@ common_start:
+ 	// Initialization common to all non-virtual Apple targets
+ #endif  // APPLE_ARM64_ARCH_FAMILY
+ 
++
++#if defined(APPLE_ARM64_ARCH_FAMILY)
+ 	// Read MIDR before start of per-SoC tunables
+ 	mrs x12, MIDR_EL1
+ 
+ 	APPLY_TUNABLES x12, x13, x14
++#endif
+ 
+ #if HAS_CLUSTER && !NO_CPU_OVRD
+ 	// Unmask external IRQs if we're restarting from non-retention WFI
+@@ -815,9 +1099,53 @@ common_start:
+ 	mov	lr, x21
+ #endif
+ 
+-	// Return to arm_init()
++	/* KEBAB: MMU on. */
++	KEBAB_STAGE 11
++
++	/*
++	 * KEBAB: the return target must be computed here, after every `bl` that
++	 * could have clobbered x30: arm_init's link address moved to its KVA.
++	 */
++	adrp	x19, EXT(arm_init)@page
++	add	x19, x19, EXT(arm_init)@pageoff
++	add	x19, x19, x22
++	sub	x19, x19, x23
++	adrp	x30, Lkebab_enter@page
++	add	x30, x30, Lkebab_enter@pageoff
++	add	x30, x30, x22
++	sub	x30, x30, x23
+ 	ret
+ 
++Lkebab_l1_bad:
++	movz	w10, #0xFFFF, lsl #16			// 0xFFFF0000 red
++	b	Lkebab_paint
++
++Lkebab_l2_bad:
++	mov	w10, #0x00FF
++	movk	w10, #0xFFFF, lsl #16			// 0xFFFF00FF magenta
++	b	Lkebab_paint
++
++Lkebab_pa_bad:
++	mov	w10, #0xFF00
++	movk	w10, #0xFFFF, lsl #16			// 0xFFFFFF00 yellow
++
++Lkebab_paint:
++	movz	x9, #0x9C00, lsl #16
++	mov	x11, #0x200000
++8:	str	w10, [x9], #4
++	subs	x11, x11, #1
++	b.ne	8b
++9:	b	9b
++
++/*
++ * KEBAB: KVA entry probe.  Only reached through the `ret` above.
++ *   bars 4 - the KVA return address was fetched and executed
++ *   bars 5 - the KVA stack push/pop worked, branching to arm_init
++ */
++Lkebab_enter:
++	/* KEBAB: reached only if the KVA return address was fetched. */
++	br	x19
++
+ Ltrampoline:
+ 	// Load VA of the trampoline
+ 	adrp	x0, arm_init_tramp@page
+diff --git a/osfmk/conf/files.arm64 b/osfmk/conf/files.arm64
+index 528625b..0ee31c6 100644
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -34,10 +34,10 @@ osfmk/arm64/WKdmCompress_4k.s	standard
+ osfmk/arm64/WKdmData.s		standard
+ osfmk/arm64/lz4_decode_arm64.s  standard
+ osfmk/arm64/lz4_encode_arm64.s  standard
+-osfmk/arm64/amcc_rorgn_ppl.c optional nos_arm_asm config_pmap_ppl
+-osfmk/arm64/amcc_rorgn_ppl_amcc.c optional nos_arm_asm config_pmap_ppl
+-osfmk/arm64/amcc_rorgn_ppl_ctrr3.c optional nos_arm_asm config_pmap_ppl
+-osfmk/arm64/amcc_rorgn_common.c optional nos_arm_asm
++osfmk/arm64/amcc_rorgn_ppl.c optional nos_arm_asm config_pmap_ppl apple_amcc
++osfmk/arm64/amcc_rorgn_ppl_amcc.c optional nos_arm_asm config_pmap_ppl apple_amcc
++osfmk/arm64/amcc_rorgn_ppl_ctrr3.c optional nos_arm_asm config_pmap_ppl apple_amcc
++osfmk/arm64/amcc_rorgn_common.c optional nos_arm_asm apple_amcc
+ osfmk/arm64/bcopy.s standard
+ osfmk/arm64/bzero.s standard
+ osfmk/arm/caches.c		standard
+diff --git a/osfmk/kern/kalloc.c b/osfmk/kern/kalloc.c
+index dbddc01..ada897e 100644
+--- a/osfmk/kern/kalloc.c
++++ b/osfmk/kern/kalloc.c
+@@ -950,6 +950,8 @@ kalloc_type_view_copy(
+ 	}
+ }
+ 
++__attribute__((used)) const uint32_t kalloc_sparse_prelink_index_version = 1;
++
+ __startup_func
+ static uint64_t
+ kalloc_type_view_parse(const kalloc_type_variant_t type)
+@@ -1032,10 +1034,46 @@ kalloc_type_view_parse(const kalloc_type_variant_t type)
+ 		cur = prelink_sect->addr;
+ 		end = prelink_sect->addr + prelink_sect->size;
+ 
+-		while (cur < end) {
++		/* A sparse native prelink supplies its actual component headers.
++		 * Keep the original contiguous KCGEN format when no index exists.
++		 */
++		kernel_section_t *macho_list = getsectbynamefromheader(
++			xnu_mh, kPrelinkTextSegment, "__macho_list");
++		uint64_t list_index = 0, list_count = 0;
++		uintptr_t previous_header = 0;
++		if (macho_list) {
++			kernel_segment_command_t *prelink_segment =
++			    getsegbynamefromheader(xnu_mh, kPrelinkTextSegment);
++			if (!macho_list->size || macho_list->size % sizeof(uintptr_t) ||
++			    macho_list->addr % sizeof(uintptr_t) ||
++			    macho_list->size > prelink_segment->vmsize ||
++			    macho_list->addr < prelink_segment->vmaddr ||
++			    macho_list->addr - prelink_segment->vmaddr >
++			    prelink_segment->vmsize - macho_list->size) {
++				panic("kalloc_type_view_parse: invalid sparse prelink index");
++			}
++			list_count = macho_list->size / sizeof(uintptr_t);
++		}
++
++		while (macho_list ? list_index < list_count : cur < end) {
++			if (macho_list) {
++				uintptr_t unslid = ((const uintptr_t *)macho_list->addr)[list_index++];
++				if ((list_index > 1 && unslid <= previous_header) ||
++				    __builtin_add_overflow(unslid, vm_kernel_slide, &cur) ||
++				    cur % sizeof(uintptr_t) || cur < prelink_sect->addr ||
++				    cur > end || end - cur < sizeof(kernel_mach_header_t)) {
++					panic("kalloc_type_view_parse: sparse header outside prelink text");
++				}
++				previous_header = unslid;
++			}
+ 			uint64_t kext_text_sz = 0;
+ 			kernel_mach_header_t *kext_mh = (kernel_mach_header_t *) cur;
+ 
++			if (macho_list && (kext_mh->magic != MH_MAGIC_64 ||
++			    kext_mh->sizeofcmds > end - cur - sizeof(*kext_mh) ||
++			    kext_mh->ncmds > kext_mh->sizeofcmds / sizeof(struct load_command))) {
++				panic("kalloc_type_view_parse: malformed sparse component header");
++			}
+ 			if (kext_mh->magic == 0) {
+ 				/*
+ 				 * Assert that we have processed all kexts and all that is left
+@@ -1058,6 +1096,15 @@ kalloc_type_view_parse(const kalloc_type_variant_t type)
+ 
+ 			for (uint32_t i = 0; i < kext_mh->ncmds && (vm_offset_t)lc < end;
+ 			    i++, lc = (struct load_command *)((vm_offset_t)lc + lc->cmdsize)) {
++				if (macho_list) {
++					vm_offset_t header_end = cur + sizeof(*kext_mh) + kext_mh->sizeofcmds;
++					if ((vm_offset_t)lc > header_end ||
++					    header_end - (vm_offset_t)lc < sizeof(*lc) ||
++					    lc->cmdsize < sizeof(*lc) || lc->cmdsize % sizeof(uintptr_t) ||
++					    lc->cmdsize > header_end - (vm_offset_t)lc) {
++						panic("kalloc_type_view_parse: malformed sparse load command");
++					}
++				}
+ 				if (lc->cmd == LC_SEGMENT_SPLIT_INFO) {
+ 					isSplitKext = true;
+ 					continue;
+@@ -1067,6 +1114,10 @@ kalloc_type_view_parse(const kalloc_type_variant_t type)
+ 
+ 				kernel_segment_command_t *seg_cmd =
+ 				    (struct segment_command_64 *)(vm_offset_t)lc;
++				if (macho_list && (lc->cmdsize < sizeof(*seg_cmd) ||
++				    seg_cmd->nsects > (lc->cmdsize - sizeof(*seg_cmd)) / sizeof(kernel_section_t))) {
++					panic("kalloc_type_view_parse: malformed sparse segment");
++				}
+ 				/*
+ 				 * Parse kalloc_type section
+ 				 */
+@@ -1100,7 +1151,9 @@ kalloc_type_view_parse(const kalloc_type_variant_t type)
+ 				break;
+ 			}
+ 
+-			cur += ((kext_text_sz + (KEXT_ALIGN_BYTES - 1)) & (~KEXT_ALIGN_MASK));
++			if (!macho_list) {
++				cur += ((kext_text_sz + (KEXT_ALIGN_BYTES - 1)) & (~KEXT_ALIGN_MASK));
++			}
+ 		}
+ 	} else {
+ 		/*
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 0bb45c5..1ab7232 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -778,11 +778,15 @@ vm_shared_region_create(
+ 			sub_map = vm_map_create_options(pmap_nested, 0,
+ 			    (vm_map_offset_t)size, VM_MAP_CREATE_PAGEABLE);
+ 
++#if !defined(APPLE_ARM64_ARCH_FAMILY) && !__ARM_16K_PG__
++			vm_map_set_page_shift(sub_map, FOURK_PAGE_SHIFT);
++#else
+ 			if (is_64bit ||
+ 			    page_shift_user32 == SIXTEENK_PAGE_SHIFT) {
+ 				/* enforce 16KB alignment of VM map entries */
+ 				vm_map_set_page_shift(sub_map, SIXTEENK_PAGE_SHIFT);
+ 			}
++#endif
+ #if __ARM_MIXED_PAGE_SIZE__
+ 			if (cputype == CPU_TYPE_ARM64 &&
+ 			    target_page_shift == FOURK_PAGE_SHIFT) {
+diff --git a/osfmk/vm/vm_user.c b/osfmk/vm/vm_user.c
+index 319affa..e32aae1 100644
+--- a/osfmk/vm/vm_user.c
++++ b/osfmk/vm/vm_user.c
+@@ -4503,7 +4503,6 @@ mach_vm_deferred_reclamation_buffer_init(
+ 	(void) task;
+ 	(void) address;
+ 	(void) size;
+-	(void) indices;
+ 	return KERN_NOT_SUPPORTED;
+ #endif /* CONFIG_DEFERRED_RECLAIM */
+ }
+diff --git a/pexpert/arm/hwtrace/hwtrace.c b/pexpert/arm/hwtrace/hwtrace.c
+index 3ba6b91..1bcdfd0 100644
+--- a/pexpert/arm/hwtrace/hwtrace.c
++++ b/pexpert/arm/hwtrace/hwtrace.c
+@@ -484,7 +484,9 @@ PE_init_cpu(void)
+ 	}
+ #endif  // DEVELOPMENT || DEBUG
+ 
++#ifndef KEBAB
+ 	pe_init_fiq();
++#endif
+ }
+ 
+ 
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 3ad743f..e7c7d4d 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -79,6 +79,18 @@ pe_init_fiq()
+ 	if (!gicd_base) {
+ 		// Find GIC DT node
+ 		error = SecureDTLookupEntry(NULL, "/arm-io/gic", &entry);
++#ifdef KEBAB
++		if (error != kSuccess) {
++			/* The live kebab DT has no Apple arm-io/gic node. */
++			gicd_base = ml_io_map(0x17A00000, 0x10000);
++			gicr_base = ml_io_map(0x17A60000, 0x100000);
++			gicr_size = 0x100000;
++			if (gicd_base == 0 || gicr_base == 0) {
++				panic("%s: cannot map kebab GIC", __func__);
++			}
++			goto gic_ready;
++		}
++#endif
+ 		if (error != kSuccess) {
+ 			panic("%s: cannot find GIC node in DT", __func__);
+ 		}
+@@ -120,8 +132,16 @@ pe_init_fiq()
+ 		gicr_size = gicr_size_prop;
+ 	}
+ 
++gic_ready:;
++
+ 	// Find the redistributor for this processor
+ 	vm_offset_t gicr_pe_base = find_gicr_pe_base();
++	/* KEBAB: signal that the GICR redistributor was found. */
++	{
++		register unsigned long x0 __asm__("x0") = 0x84000009UL;
++		register unsigned long x1 __asm__("x1") = 0;
++		__asm__ volatile ("smc #0" : "+r"(x0) : "r"(x1) : "memory");
++	}
+ 
+ 	// Mark this PE to be awake
+ 	uint32_t gicr_waker = gicr_read32(GICR_WAKER);
+diff --git a/pexpert/pexpert/arm64/KEBAB.h b/pexpert/pexpert/arm64/KEBAB.h
+new file mode 100644
+index 0000000..6928f98
+--- /dev/null
++++ b/pexpert/pexpert/arm64/KEBAB.h
+@@ -0,0 +1,90 @@
++/*
++ * Copyright (c) 2016 Apple Inc. All rights reserved.
++ */
++
++#ifndef _PEXPERT_ARM_KEBAB_H
++#define _PEXPERT_ARM_KEBAB_H
++
++#define NO_MONITOR 1
++#define NO_ECORE 1
++
++#define BCM2837
++#define BCM2837_BRINGUP
++#define ARM_ARCH_TIMER
++
++/* The SM8250 uses a GICv3; pe_fiq.c and sleh_irq take the KEBAB path. */
++#define KEBAB 1
++#define KEBAB_VTIMER_INTID 27
++#define KEBAB_IPI_SGI 1
++#define GIC_SPURIOUS_IRQ 1023
++#define GICR_PE_SIZE 0x20000
++#define GICD_CTLR 0x0
++#define GICD_CTLR_ENABLEGRP1 0x1
++#define GICD_CTLR_ENABLEGRP1A 0x2
++#define GICD_CTLR_ARE_NS 0x10
++#define GICD_CTLR_RWP 0x80000000
++#define GICR_TYPER 0x08
++#define GICR_WAKER 0x14
++#define GICR_IGROUPR0 0x10080
++#define GICR_ISENABLER0 0x10100
++#define GICR_IPRIORITYR0 0x10400
++#define GICR_TYPER_AFFINITY_VALUE_SHIFT 32
++#define GICR_TYPER_LAST 0x10
++#define GICR_WAKER_PROCESSORSLEEP 0x2
++#define GICR_WAKER_CHILDRENASLEEP 0x4
++#define ICC_CTLR_EOIMODE 0x2
++#define ICC_SRE_SRE 0x1
++
++#define __ARM_ARCH__              8
++#define __ARM_VMSA__              8
++#define __ARM_VFP__               4
++#define __ARM_COHERENT_CACHE__    1
++#define __ARM_DEBUG__             7
++#define __ARM64_PMAP_SUBPAGE_L1__ 1
++
++#ifndef ASSEMBLER
++
++#define PI3_UART
++
++#define PI3_BREAK                               asm volatile("brk #0");
++
++#define BCM2837_GPFSEL0_V               (pi3_gpio_base_vaddr + 0x0)
++#define BCM2837_GPSET0_V                (pi3_gpio_base_vaddr + 0x1C)
++#define BCM2837_GPCLR0_V                (pi3_gpio_base_vaddr + 0x28)
++#define BCM2837_GPPUD_V                 (pi3_gpio_base_vaddr + 0x94)
++#define BCM2837_GPPUDCLK0_V             (pi3_gpio_base_vaddr + 0x98)
++
++#define BCM2837_FSEL_INPUT              0x0
++#define BCM2837_FSEL_OUTPUT             0x1
++#define BCM2837_FSEL_ALT0               0x4
++#define BCM2837_FSEL_ALT1               0x5
++#define BCM2837_FSEL_ALT2               0x6
++#define BCM2837_FSEL_ALT3               0x7
++#define BCM2837_FSEL_ALT4               0x3
++#define BCM2837_FSEL_ALT5               0x2
++
++#define BCM2837_FSEL_NFUNCS             54
++#define BCM2837_FSEL_REG(func)          (BCM2837_GPFSEL0_V + (4 * ((func) / 10)))
++#define BCM2837_FSEL_OFFS(func)         (((func) % 10) * 3)
++#define BCM2837_FSEL_MASK(func)         (0x7 << BCM2837_FSEL_OFFS(func))
++
++#define BCM2837_AUX_ENABLES_V           (pi3_aux_base_vaddr + 0x4)
++#define BCM2837_AUX_MU_IO_REG_V         (pi3_aux_base_vaddr + 0x40)
++#define BCM2837_AUX_MU_IER_REG_V        (pi3_aux_base_vaddr + 0x44)
++#define BCM2837_AUX_MU_IIR_REG_V        (pi3_aux_base_vaddr + 0x48)
++#define BCM2837_AUX_MU_LCR_REG_V        (pi3_aux_base_vaddr + 0x4C)
++#define BCM2837_AUX_MU_MCR_REG_V        (pi3_aux_base_vaddr + 0x50)
++#define BCM2837_AUX_MU_LSR_REG_V        (pi3_aux_base_vaddr + 0x54)
++#define BCM2837_AUX_MU_MSR_REG_V        (pi3_aux_base_vaddr + 0x58)
++#define BCM2837_AUX_MU_SCRATCH_V        (pi3_aux_base_vaddr + 0x5C)
++#define BCM2837_AUX_MU_CNTL_REG_V       (pi3_aux_base_vaddr + 0x60)
++#define BCM2837_AUX_MU_STAT_REG_V       (pi3_aux_base_vaddr + 0x64)
++#define BCM2837_AUX_MU_BAUD_REG_V       (pi3_aux_base_vaddr + 0x68)
++#define BCM2837_PUT32(addr, value) do { *((volatile uint32_t *) addr) = value; } while(0)
++#define BCM2837_GET32(addr) *((volatile uint32_t *) addr)
++
++#define PLATFORM_PANIC_LOG_PADDR        0x3c0fc000
++#define PLATFORM_PANIC_LOG_SIZE         16384        // 16kb
++#endif /* ! ASSEMBLER */
++
++#endif /* ! _PEXPERT_ARM_KEBAB_H */
+diff --git a/pexpert/pexpert/arm64/Makefile b/pexpert/pexpert/arm64/Makefile
+index 3015579..833cf08 100644
+--- a/pexpert/pexpert/arm64/Makefile
++++ b/pexpert/pexpert/arm64/Makefile
+@@ -18,7 +18,8 @@ PRIVATE_KERNELFILES = \
+ 	H13.h \
+ 	H14.h \
+ 	VMAPPLE.h \
+-	BCM2837.h
++	BCM2837.h \
++	KEBAB.h
+ 
+ 
+ # Headers installed into System.framework/PrivateHeaders (userspace internal SDK only).
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+index 40781c9..0f67008 100644
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -140,6 +140,16 @@
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
+ 
++/* kebab: OnePlus 8T / SM8250, 4 KiB granule. */
++#ifdef ARM64_BOARD_CONFIG_KEBAB
++#include <pexpert/arm64/KEBAB.h>
++
++#define MAX_L2_CLINE                   6
++#define MAX_CPUS                       8
++#define MAX_CPU_CLUSTERS               1
++#define CORE_NCTRS                     8
++#endif  /* ARM64_BOARD_CONFIG_KEBAB */
++
+ #ifdef ARM64_BOARD_CONFIG_VMAPPLE
+ #include <pexpert/arm64/VMAPPLE.h>
+ 
