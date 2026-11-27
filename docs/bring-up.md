@@ -1290,3 +1290,14 @@ For the device the marker channel was rebuilt again: `kebab_digit()` paints the
 mark number as large seven-segment digits (40x90 px each, at row 2200), so a
 photo or a spoken description gives the exact mark instead of a stripe count.
 Marks 41-49 and the `arm_init` tail codes 10-14 use it.
+
+Update (11-27d): the seven-segment number never appeared (`noBootLog84`), so
+the mark right after the TTBR0 step (`kebab_digit(41)`) still does not run.
+Since `set_mmu_ttb(invalid_ttep)` is commented out for bring-up, TTBR0 keeps
+the bootstrap identity map and the markers write through their physical
+address; a marker that does not appear therefore means execution stops before
+it, not that the panel is unreachable.
+
+Next session: place a digit mark immediately after `kebab_bars(39)` (before any
+of the switch calls) to prove the renderer works, then move it forward one
+call at a time.
