@@ -1278,3 +1278,15 @@ Two local fixes were needed for the new framework:
 Until the firmware path is understood, the working recipe is: build the kernel
 with either checkout, then pack the image with the old framework
 (`tmp/buildimg.sh`, which takes `KERNEL=`).
+
+Update (11-27c): QEMU is not the faster channel it looked like.  With the
+current kernel it faults on a *prefetch* at the physical address 0x4b217858
+right after the MMU is enabled, i.e. the CPU runs with the MMU on but branches
+to a physical address (TTBR0 then reports a translation fault).  That is a
+different failure from the device, which boots past the switch, so QEMU cannot
+stand in for the device yet.
+
+For the device the marker channel was rebuilt again: `kebab_digit()` paints the
+mark number as large seven-segment digits (40x90 px each, at row 2200), so a
+photo or a spoken description gives the exact mark instead of a stripe count.
+Marks 41-49 and the `arm_init` tail codes 10-14 use it.
