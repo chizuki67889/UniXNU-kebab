@@ -1336,3 +1336,16 @@ before `PE_create_console`).
 
 Workflow reminder: the patch must be re-exported after every work-tree edit
 (`tmp/export-patch.sh`), otherwise the next build silently drops it.
+
+Update (11-28c): the stop at mark 22 is `PE_create_console()`, not kprintf.
+The first thing that function does is `check_for_panic_log()`, which reads the
+head of the frame buffer through `PE_state.video.v_baseAddr` - a value
+`boot_args` supplies as a **physical** address.  Once the kernel pmap is live
+that address is not mapped as a VA, so the read faults.
+
+The fix keeps the kernel's own convention: map the frame buffer with
+`ml_io_map()` (the early-boot `io_map` path that grabs a kernel VA from
+`virtual_space_start` and maps it with block descriptors) and replace
+`PE_state.video.v_baseAddr` with the returned VA before `PE_create_console()`.
+Marks 23/24 bracket the mapping so the next photo shows whether the map itself
+succeeds (`noBootLog89`).

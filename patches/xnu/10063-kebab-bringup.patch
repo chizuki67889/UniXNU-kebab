@@ -1500,7 +1500,7 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..98e7b1c 100644
+index 8fe43b6..dc1b461 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -341,11 +341,203 @@ arm_setup_pre_sign(void)
@@ -1845,11 +1845,24 @@ index 8fe43b6..98e7b1c 100644
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -574,10 +795,13 @@ arm_init(
+@@ -574,10 +795,26 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
 +	kebab_digit(22);
++	/*
++	 * KEBAB: boot_args carries the frame buffer's *physical* address, but the
++	 * video console dereferences it as a kernel virtual address (PE_create_console
++	 * starts with check_for_panic_log(), which reads the head of VRAM).  Map the
++	 * frame buffer into the kernel address space and hand that VA to PE_state.
++	 */
++	if (PE_state.video.v_baseAddr != 0 && PE_state.video.v_baseAddr < 0x100000000ULL) {
++		extern vm_offset_t ml_io_map(vm_map_offset_t phys_addr, vm_size_t size);
++		vm_size_t fb_bytes = (vm_size_t)PE_state.video.v_rowBytes * PE_state.video.v_height;
++		kebab_digit(23);
++		PE_state.video.v_baseAddr = ml_io_map((vm_map_offset_t)PE_state.video.v_baseAddr, fb_bytes);
++		kebab_digit(24);
++	}
  	PE_create_console();
 +	kebab_digit(15);
  
@@ -1859,7 +1872,7 @@ index 8fe43b6..98e7b1c 100644
  
  #if __arm64__
  #if DEBUG
-@@ -586,8 +810,10 @@ arm_init(
+@@ -586,8 +823,10 @@ arm_init(
  #endif
  
  	cpu_machine_idle_init(TRUE);
@@ -1870,7 +1883,7 @@ index 8fe43b6..98e7b1c 100644
  
  #if __arm64__
  	extern bool cpu_config_correct;
-@@ -596,6 +822,7 @@ arm_init(
+@@ -596,6 +835,7 @@ arm_init(
  	}
  
  	ml_map_cpu_pio();
@@ -1878,7 +1891,7 @@ index 8fe43b6..98e7b1c 100644
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(true);
-@@ -604,14 +831,17 @@ arm_init(
+@@ -604,14 +844,17 @@ arm_init(
  #endif
  
  	cpu_timebase_init(TRUE);
