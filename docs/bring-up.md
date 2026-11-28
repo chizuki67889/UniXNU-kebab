@@ -1368,3 +1368,24 @@ Also note the framebuffer convention: `initialize_screen()` only treats
 marker); with bit0 clear it is used as a kernel virtual address.  The kernel now
 sets bit0 so XNU maps the buffer itself with `ml_io_map_unmappable()` and the
 correct cache attributes.
+
+Update (11-28e): the video console is up.  With the panic-log address removed
+from `KEBAB.h` and from the device tree (`noBootLog94`) the panel shows **20**,
+which means
+
+    23 the framebuffer was handed over as a physical address (bit0 set)
+    15 PE_create_console()          -> video console created
+    16 PE_init_printf()             -> kprintf output enabled
+    17 cpu_machine_idle_init()
+    18 PE_init_platform(TRUE, ...)
+    19 ml_map_cpu_pio()
+    20 cpu_timebase_init()
+
+`check_for_panic_log()` was the blocker: the old framework injected `/pram`
+with a default base of 0x17F00000 for every board, and the kernel mapped and
+zeroed that range before the console existed.  The injection now only happens
+when the board configures `[adt] pram`, and `KEBAB.h` no longer defines
+`PLATFORM_PANIC_LOG_PADDR` (0x3c0fc000 came from the BCM2837 header).
+
+Marks 27/28 now bracket the `dram-base` / `dram-size` lookups and the stack
+guard setup right before `machine_startup()` (`noBootLog95`).

@@ -1500,7 +1500,7 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..28f2671 100644
+index 8fe43b6..69c535d 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -341,11 +341,203 @@ arm_setup_pre_sign(void)
@@ -1910,6 +1910,22 @@ index 8fe43b6..28f2671 100644
  
  
  #if HIBERNATION
+@@ -640,6 +882,7 @@ arm_init(
+ 
+ 	gDramBase = *dram_base;
+ 	gDramSize = *dram_size;
++	kebab_digit(27);
+ 
+ 	/*
+ 	 * Initialize the stack protector for all future calls
+@@ -653,6 +896,7 @@ arm_init(
+ 	 * against string vulnerabilities
+ 	 */
+ 	__stack_chk_guard &= ~(0xFFULL << 8);
++	kebab_digit(28);
+ 	machine_startup(args);
+ }
+ 
 diff --git a/osfmk/arm/commpage/commpage.c b/osfmk/arm/commpage/commpage.c
 index 896a7c8..315ecea 100644
 --- a/osfmk/arm/commpage/commpage.c
