@@ -1389,3 +1389,28 @@ when the board configures `[adt] pram`, and `KEBAB.h` no longer defines
 
 Marks 27/28 now bracket the `dram-base` / `dram-size` lookups and the stack
 guard setup right before `machine_startup()` (`noBootLog95`).
+
+Update (11-28f): the kernel is now well inside `kernel_bootstrap`.  The panel
+shows the mark number as a seven-segment figure (40x90 px, bottom of the
+screen), which removed all the stripe-counting guesswork.  Marks reached:
+
+    25 check_for_panic_log()          33 console_init()
+    26 PE_initialize_console()        34 stackshot_init()
+    27 dram-base / dram-size lookups  35 sched_init()
+    28 stack guard, before machine_   36 mac_policy_init()
+       startup()                     37 startup_initialize_upto(MACH_IPC)
+    29 machine_conf()                 38 PMAP_ACTIVATE_KERNEL
+    30 kernel_bootstrap() entry
+    31 vm_mem_bootstrap()
+    32 startup_initialize_upto(OSLOG)
+
+So the scheduler, MAC policy and Mach IPC are initialised and the kernel pmap
+is active.  Notes for the next session:
+
+* The kernel's own console text does not appear on the panel even though the
+  video console was created (mark 15) and `PE_init_printf` ran (mark 16); the
+  digits prove the frame buffer still takes writes.  Next experiment: force
+  `disableConsoleOutput = FALSE` and make sure `switch_to_serial_console()` was
+  not selected by `serial_init()`.
+* `kebab_bars()` still clears 8 MB per call; keep it for the early ladder only
+  and use `kebab_digit()` after the console exists.
