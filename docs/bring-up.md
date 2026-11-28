@@ -1315,3 +1315,24 @@ The workflow is therefore: edit the work tree, re-export
 build.  The patch now carries the digit renderer and the `kebab_digit()`
 marks, and `kebab_digit(99)` is painted at the entry of `arm_init` as a proof
 that the renderer reaches the panel.
+
+Update (11-28b): the kernel now finishes `arm_init`.  With the seven-segment
+markers in the patch (`noBootLog86`) the panel shows **14**, which is the mark
+placed after `kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF)`:
+
+    10 arm_vm_init() returned
+    11 sleep_token_buffer_init()
+    12 PE_consistent_debug_inherit()
+    13 serial_init()
+    14 kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF)
+
+So the pmap, the TTBR switch (with TTBR0 kept warm for bring-up), the serial
+probe and the kprintf initialisation all complete.  `noBootLog87` adds marks
+15-20 (`PE_create_console`, `PE_init_printf`, `cpu_machine_idle_init`,
+`PE_init_platform`, `ml_map_cpu_pio`, `cpu_timebase_init`) and it still stops
+at 14, so the next suspect is `kprintf()` itself or `PE_create_console()`;
+`noBootLog88` splits that with 21 (right after the kprintf) and 22 (right
+before `PE_create_console`).
+
+Workflow reminder: the patch must be re-exported after every work-tree edit
+(`tmp/export-patch.sh`), otherwise the next build silently drops it.

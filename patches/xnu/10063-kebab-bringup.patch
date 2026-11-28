@@ -1500,7 +1500,7 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..2d8d4d4 100644
+index 8fe43b6..98e7b1c 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -341,11 +341,203 @@ arm_setup_pre_sign(void)
@@ -1825,7 +1825,7 @@ index 8fe43b6..2d8d4d4 100644
  
  	if (debug_boot_arg) {
  		patch_low_glo();
-@@ -527,13 +743,17 @@ arm_init(
+@@ -527,14 +743,19 @@ arm_init(
  
  #if __arm64__ && WITH_CLASSIC_S2R
  	sleep_token_buffer_init();
@@ -1841,9 +1841,51 @@ index 8fe43b6..2d8d4d4 100644
  	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
 +	kebab_digit(14);
  	kprintf("kprintf initialized\n");
++	kebab_digit(21);
  
  	serialmode = 0;
-@@ -610,8 +830,10 @@ arm_init(
+ 	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
+@@ -574,10 +795,13 @@ arm_init(
+ 		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
+ 		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
+ 	}
++	kebab_digit(22);
+ 	PE_create_console();
++	kebab_digit(15);
+ 
+ 	/* setup console output */
+ 	PE_init_printf(FALSE);
++	kebab_digit(16);
+ 
+ #if __arm64__
+ #if DEBUG
+@@ -586,8 +810,10 @@ arm_init(
+ #endif
+ 
+ 	cpu_machine_idle_init(TRUE);
++	kebab_digit(17);
+ 
+ 	PE_init_platform(TRUE, &BootCpuData);
++	kebab_digit(18);
+ 
+ #if __arm64__
+ 	extern bool cpu_config_correct;
+@@ -596,6 +822,7 @@ arm_init(
+ 	}
+ 
+ 	ml_map_cpu_pio();
++	kebab_digit(19);
+ 
+ #if APPLE_ARM64_ARCH_FAMILY
+ 	configure_late_apple_regs(true);
+@@ -604,14 +831,17 @@ arm_init(
+ #endif
+ 
+ 	cpu_timebase_init(TRUE);
++	kebab_digit(20);
+ 
+ #if KPERF
+ 	/* kptimer_curcpu_up() must be called after cpu_timebase_init */
  	kptimer_curcpu_up();
  #endif /* KPERF */
  
