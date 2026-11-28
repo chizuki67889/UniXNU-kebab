@@ -1301,3 +1301,17 @@ it, not that the panel is unreachable.
 Next session: place a digit mark immediately after `kebab_bars(39)` (before any
 of the switch calls) to prove the renderer works, then move it forward one
 call at a time.
+
+Update (11-28): the work-tree edits are not persistent by themselves.  Every
+build re-clones `.cache/xnu-work` from the feed and replays
+`patches/xnu/series`, so anything edited directly in the tree is gone by the
+next build.  That is why the seven-segment markers never appeared in
+`noBootLog84`: the digit code existed only in the tree, the build re-created
+the tree from the patch, and the kernel came out without it.
+
+The workflow is therefore: edit the work tree, re-export
+`patches/xnu/10063-kebab-bringup.patch`
+(`git add -N` the new files, `git diff > patch`, `git reset`), and only then
+build.  The patch now carries the digit renderer and the `kebab_digit()`
+marks, and `kebab_digit(99)` is painted at the entry of `arm_init` as a proof
+that the renderer reaches the panel.

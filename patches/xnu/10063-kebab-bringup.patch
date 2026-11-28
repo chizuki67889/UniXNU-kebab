@@ -1500,10 +1500,10 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..a2eceb5 100644
+index 8fe43b6..2d8d4d4 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -341,11 +341,143 @@ arm_setup_pre_sign(void)
+@@ -341,11 +341,203 @@ arm_setup_pre_sign(void)
   *		Function:		Runs on the boot CPU, once, on entry from iBoot.
   */
  
@@ -1561,6 +1561,65 @@ index 8fe43b6..a2eceb5 100644
 +}
 +
 +uint64_t kebab_fb_pa = 0x9C000000UL;
++
++/*
++ * KEBAB: paint the marker number as large seven-segment digits at the bottom of
++ * the panel, so a photo or a spoken description identifies the mark exactly.
++ */
++static const unsigned char kebab_seg[10] = {
++	0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f
++};
++
++static void
++kebab_digit_at(volatile unsigned int *fb, unsigned int digit, unsigned int x0, unsigned int y0)
++{
++	unsigned int bits = kebab_seg[digit % 10];
++	const unsigned int w = 40, h = 90, t = 12;
++	struct { unsigned int x, y, dx, dy; } seg[7] = {
++		{ t, 0, w - 2 * t, t },                 /* A */
++		{ w - t, t, t, h / 2 - t },             /* B */
++		{ w - t, h / 2, t, h / 2 - t },         /* C */
++		{ t, h - t, w - 2 * t, t },             /* D */
++		{ 0, h / 2, t, h / 2 - t },             /* E */
++		{ 0, t, t, h / 2 - t },                 /* F */
++		{ t, h / 2 - t / 2, w - 2 * t, t },     /* G */
++	};
++	for (unsigned int i = 0; i < 7; i++) {
++		if ((bits & (1u << i)) == 0) {
++			continue;
++		}
++		for (unsigned int dy = 0; dy < seg[i].dy; dy++) {
++			volatile unsigned int *row = fb + (y0 + seg[i].y + dy) * 1080 + x0 + seg[i].x;
++			for (unsigned int dx = 0; dx < seg[i].dx; dx++) {
++				row[dx] = 0xFFFFFFFFu;
++			}
++		}
++	}
++}
++
++void
++kebab_digit(unsigned int value)
++{
++	vm_offset_t pa = (vm_offset_t)kebab_fb_pa;
++	volatile unsigned int *fb;
++	if (pa == 0) {
++		return;
++	}
++	fb = (volatile unsigned int *)(kebab_kva_on ? phystokv(pa) : pa);
++	/* black box first, so the digits stay readable over anything */
++	for (unsigned int y = 2280; y < 2400; y++) {
++		volatile unsigned int *row = fb + y * 1080 + 300;
++		for (unsigned int x = 0; x < 480; x++) {
++			row[x] = 0;
++		}
++	}
++	if (value < 10) {
++		kebab_digit_at(fb, value, 500, 2300);
++	} else {
++		kebab_digit_at(fb, value / 10, 420, 2300);
++		kebab_digit_at(fb, value % 10, 520, 2300);
++	}
++}
 +
 +/*
 + * KEBAB: encode a 4-bit value as four full-width bars at fixed rows near the
@@ -1644,10 +1703,11 @@ index 8fe43b6..a2eceb5 100644
  	boot_args       *args)
  {
 +	kebab_bars(12);
++	kebab_digit(99);
  	unsigned int    maxmem;
  	uint32_t        memsize;
  	uint64_t        xmaxmem;
-@@ -354,14 +486,17 @@ arm_init(
+@@ -354,14 +546,17 @@ arm_init(
  	unsigned int dt_entry_size = 0;
  
  	arm_setup_pre_sign();
@@ -1665,7 +1725,7 @@ index 8fe43b6..a2eceb5 100644
  #if defined(HAS_APPLE_PAC)
  	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
  	BootCpuData.rop_key = ml_default_rop_pid();
-@@ -369,6 +504,7 @@ arm_init(
+@@ -369,6 +564,7 @@ arm_init(
  #endif /* defined(HAS_APPLE_PAC) */
  
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
@@ -1673,7 +1733,7 @@ index 8fe43b6..a2eceb5 100644
  
  #if __arm64__
  	configure_timer_apple_regs();
-@@ -377,6 +513,7 @@ arm_init(
+@@ -377,6 +573,7 @@ arm_init(
  
  	configure_misc_apple_boot_args();
  	configure_misc_apple_regs(true);
@@ -1681,7 +1741,7 @@ index 8fe43b6..a2eceb5 100644
  
  #if (DEVELOPMENT || DEBUG)
  	unsigned long const *platform_stall_ptr = NULL;
-@@ -392,6 +529,7 @@ arm_init(
+@@ -392,6 +589,7 @@ arm_init(
  	}
  
  	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_ARM_INIT);
@@ -1689,7 +1749,7 @@ index 8fe43b6..a2eceb5 100644
  
  	chosen = NULL; // Force a re-lookup later on since VM addresses are not final at this point
  	dt_entry_size = 0;
-@@ -399,6 +537,10 @@ arm_init(
+@@ -399,6 +597,10 @@ arm_init(
  
  
  	{
@@ -1700,7 +1760,7 @@ index 8fe43b6..a2eceb5 100644
  		/*
  		 * Select the advertised kernel page size.
  		 */
-@@ -417,8 +559,14 @@ arm_init(
+@@ -417,8 +619,14 @@ arm_init(
  			PAGE_SHIFT_CONST = ARM_PGSHIFT;
  		}
  
@@ -1715,7 +1775,7 @@ index 8fe43b6..a2eceb5 100644
  #ifdef  APPLETYPHOON
  		if (PE_parse_boot_argn("cpus_defeatures", &cpus_defeatures, sizeof(cpus_defeatures))) {
  			if ((cpus_defeatures & 0xF) != 0) {
-@@ -430,6 +578,7 @@ arm_init(
+@@ -430,6 +638,7 @@ arm_init(
  #endif
  
  	ml_parse_cpu_topology();
@@ -1723,7 +1783,7 @@ index 8fe43b6..a2eceb5 100644
  
  
  	master_cpu = ml_get_boot_cpu_number();
-@@ -450,6 +599,7 @@ arm_init(
+@@ -450,6 +659,7 @@ arm_init(
  	thread->machine.CpuDatap = &BootCpuData;
  	thread->machine.pcpu_data_base = (vm_offset_t)0;
  	machine_set_current_thread(thread);
@@ -1731,7 +1791,7 @@ index 8fe43b6..a2eceb5 100644
  
  	/*
  	 * Preemption is enabled for this thread so that it can lock mutexes without
-@@ -459,11 +609,13 @@ arm_init(
+@@ -459,11 +669,13 @@ arm_init(
  	 */
  	thread->machine.preemption_count = 0;
  	cpu_bootstrap();
@@ -1745,7 +1805,7 @@ index 8fe43b6..a2eceb5 100644
  
  	/*
  	 * Initialize the timer callout world
-@@ -471,8 +623,10 @@ arm_init(
+@@ -471,8 +683,10 @@ arm_init(
  	timer_call_init();
  
  	cpu_init();
@@ -1756,34 +1816,34 @@ index 8fe43b6..a2eceb5 100644
  
  	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
  		xmaxmem = (uint64_t) maxmem * (1024 * 1024);
-@@ -520,6 +674,8 @@ arm_init(
+@@ -520,6 +734,8 @@ arm_init(
  #endif  /* __ARM_PAN_AVAILABLE__ */
  
  	arm_vm_init(xmaxmem, args);
 +	kebab_bars(25);
-+	kebab_code(10);
++	kebab_digit(10);
  
  	if (debug_boot_arg) {
  		patch_low_glo();
-@@ -527,13 +683,17 @@ arm_init(
+@@ -527,13 +743,17 @@ arm_init(
  
  #if __arm64__ && WITH_CLASSIC_S2R
  	sleep_token_buffer_init();
-+		kebab_code(11);
++		kebab_digit(11);
  #endif
  
  	PE_consistent_debug_inherit();
-+	kebab_code(12);
++	kebab_digit(12);
  
  	/* Setup debugging output. */
  	const unsigned int serial_exists = serial_init();
-+	kebab_code(13);
++	kebab_digit(13);
  	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
-+	kebab_code(14);
++	kebab_digit(14);
  	kprintf("kprintf initialized\n");
  
  	serialmode = 0;
-@@ -610,8 +770,10 @@ arm_init(
+@@ -610,8 +830,10 @@ arm_init(
  	kptimer_curcpu_up();
  #endif /* KPERF */
  
@@ -1960,10 +2020,10 @@ index 5eb664c..3f59f6b 100644
  
  	bool reserved11;
 diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
-index 985370e..bee79d6 100644
+index 985370e..e38dc6a 100644
 --- a/osfmk/arm64/arm_vm_init.c
 +++ b/osfmk/arm64/arm_vm_init.c
-@@ -32,6 +32,12 @@
+@@ -32,6 +32,13 @@
  #include <kern/assert.h>
  #include <kern/misc_protos.h>
  #include <kern/monotonic.h>
@@ -1971,12 +2031,13 @@ index 985370e..bee79d6 100644
 +extern void kebab_bars(unsigned int count);
 +extern void kebab_bars_compact(unsigned int count);
 +extern void kebab_code(unsigned int value);
++extern void kebab_digit(unsigned int value);
 +extern void kebab_mark(unsigned int slot);
 +boolean_t kebab_kva_on = FALSE;
  #include <mach/vm_types.h>
  #include <mach/vm_param.h>
  #include <vm/vm_kern.h>
-@@ -1839,6 +1845,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1839,6 +1846,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	real_phys_size = args->memSize + (shadow_ptop - shadow_pbase);
  #else
  	real_phys_size = args->memSize;
@@ -1984,7 +2045,7 @@ index 985370e..bee79d6 100644
  #endif
  	/*
  	 * Ensure the physical region we specify for the VM to manage ends on a
-@@ -1919,6 +1926,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1919,6 +1927,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	}
  
  	boot_tte = (tt_entry_t *)&bootstrap_pagetables;
@@ -1992,7 +2053,7 @@ index 985370e..bee79d6 100644
  	boot_ttep = kvtophys((vm_offset_t)boot_tte);
  
  #if DEVELOPMENT || DEBUG
-@@ -1932,6 +1940,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1932,6 +1941,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  		panic("BOOTSTRAP_TABLE_SIZE too small for memory config");
  	}
  #endif
@@ -2000,7 +2061,7 @@ index 985370e..bee79d6 100644
  
  	/*
  	 *  TTBR0 L1, TTBR0 L2 - 1:1 bootstrap mapping.
-@@ -1945,6 +1954,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1945,6 +1955,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 * to trampoline to KVA. this requires only 3 pages to stay resident.
  	 */
  	first_avail_phys = avail_start = args->topOfKernelData;
@@ -2008,7 +2069,7 @@ index 985370e..bee79d6 100644
  
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
  	arm_replace_identity_map();
-@@ -1978,6 +1988,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -1978,6 +1989,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 *   the so called physical aperture should be statically mapped
  	 */
  	init_ptpages(cpu_tte, gVirtBase, dynamic_memory_begin, TRUE, ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
@@ -2016,7 +2077,7 @@ index 985370e..bee79d6 100644
  
  #if defined(ARM_LARGE_MEMORY)
  	/*
-@@ -2023,6 +2034,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2023,6 +2035,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	segPLKLINKEDITB  = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__PLK_LINKEDIT", &segSizePLKLINKEDIT);
  	segLASTB         = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__LAST", &segSizeLAST);
  	segLASTDATACONSTB = (vm_offset_t) getsegdatafromheader(&_mh_execute_header, "__LASTDATA_CONST", &segSizeLASTDATACONST);
@@ -2024,7 +2085,7 @@ index 985370e..bee79d6 100644
  
  	sectHIBTEXTB     = (vm_offset_t) getsectdatafromheader(&_mh_execute_header, "__TEXT_EXEC", "__hib_text", &sectSizeHIBTEXT);
  	sectHIBDATACONSTB = (vm_offset_t) getsectdatafromheader(&_mh_execute_header, "__DATA_CONST", "__hib_const", &sectSizeHIBDATACONST);
-@@ -2030,6 +2042,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2030,6 +2043,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  
  	if (kernel_mach_header_is_in_fileset(&_mh_execute_header)) {
  		kernel_mach_header_t *kc_mh = PE_get_kc_header(KCKindPrimary);
@@ -2032,7 +2093,7 @@ index 985370e..bee79d6 100644
  
  		// fileset has kext PLK_TEXT_EXEC under kernel collection TEXT_EXEC following kernel's LAST
  		segKCTEXTEXECB = (vm_offset_t) getsegdatafromheader(kc_mh,             "__TEXT_EXEC", &segSizeKCTEXTEXEC);
-@@ -2066,6 +2079,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2066,6 +2080,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  		segPRELINKINFOB = (vm_offset_t) getsegdatafromheader(kc_mh,            "__PRELINK_INFO", &segSizePRELINKINFO);
  		segLINKB        = (vm_offset_t) getsegdatafromheader(kc_mh,            "__LINKEDIT", &segSizeLINK);
  	}
@@ -2040,7 +2101,7 @@ index 985370e..bee79d6 100644
  
  	(void) PE_parse_boot_argn("use_contiguous_hint", &use_contiguous_hint, sizeof(use_contiguous_hint));
  	assert(segSizePRELINKTEXT < 0x03000000); /* 23355738 */
-@@ -2100,8 +2114,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2100,8 +2115,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  
  	vm_prelink_sdata = segPRELINKDATAB;
  	vm_prelink_edata = segPRELINKDATAB + segSizePRELINKDATA;
@@ -2051,7 +2112,7 @@ index 985370e..bee79d6 100644
  
  	/*
  	 * Initialize the page tables for the low globals:
-@@ -2112,6 +2128,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2112,6 +2129,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	cpu_l1_tte = cpu_tte + ((va_l1 & ARM_TT_L1_INDEX_MASK) >> ARM_TT_L1_SHIFT);
  	cpu_l2_tte = ((tt_entry_t *) phystokv(((*cpu_l1_tte) & ARM_TTE_TABLE_MASK))) + ((va_l2 & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT);
  	ptpage_vaddr = alloc_ptpage(TRUE);
@@ -2059,7 +2120,7 @@ index 985370e..bee79d6 100644
  	*cpu_l2_tte = (kvtophys(ptpage_vaddr) & ARM_TTE_TABLE_MASK) | ARM_TTE_TYPE_TABLE | ARM_TTE_VALID | ARM_TTE_TABLE_PXN | ARM_TTE_TABLE_XN;
  	bzero((void *)ptpage_vaddr, ARM_PGBYTES);
  
-@@ -2132,6 +2149,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2132,6 +2150,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	 * With legacy 3 level table systems we never mapped more than a single L1 entry so this may be dead code
  	 */
  	init_ptpages(cpu_tte, dynamic_memory_begin, VM_MAX_KERNEL_ADDRESS, TRUE, ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
@@ -2067,7 +2128,7 @@ index 985370e..bee79d6 100644
  #endif
  
  #if KASAN
-@@ -2148,17 +2166,47 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2148,17 +2167,47 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  	arm_set_user_tbi();
  
  	arm_vm_physmap_init(args);
@@ -2089,16 +2150,16 @@ index 985370e..bee79d6 100644
 +	 * upstream set_mmu_ttb(invalid_ttep) once bring-up is done.
 +	 */
 +	/* set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK); */
-+	kebab_code(1);
++	kebab_digit(1);
  	flush_mmu_tlb();
-+	kebab_code(2);
++	kebab_digit(2);
  	kva_active = TRUE;
-+	kebab_code(3);
++	kebab_digit(3);
  	// global table pointers may need to be different due to physical aperture remapping
  	cpu_tte = (tt_entry_t*)(phystokv(cpu_ttep));
-+	kebab_code(2);
++	kebab_digit(2);
  	invalid_tte = (tt_entry_t*)(phystokv(invalid_ttep));
-+	kebab_code(3);
++	kebab_digit(3);
 +	{
 +		unsigned int code = 0;
 +		if (cpu_ttep == 0 || invalid_ttep == 0) {
@@ -2111,51 +2172,51 @@ index 985370e..bee79d6 100644
 +			code |= 2;
 +		}
 +		if (code != 0) {
-+			kebab_code(7);
++			kebab_digit(7);
 +		}
 +	}
  
  	// From here on out, we're off the bootstrap translation tables.
  
-@@ -2190,6 +2238,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2190,6 +2239,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  
  	/* Calculate the number of pages that belong to the kernelcache. */
  	vm_page_kernelcache_count = (unsigned int) (atop_64(arm_vm_kernelcache_phys_end - arm_vm_kernelcache_phys_start));
-+	kebab_code(4);
++	kebab_digit(4);
  
  	if (arm_vm_auxkc_init()) {
  		if (segLOWESTROAuxKC < segLOWESTRO) {
-@@ -2207,6 +2256,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2207,6 +2257,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  		flush_mmu_tlb();
  	}
  
-+	kebab_code(5);
++	kebab_digit(5);
  	sane_size = mem_size - (avail_start - gPhysBase);
  	max_mem = mem_size;
  	vm_kernel_slid_base = segLOWESTTEXT;
-@@ -2223,6 +2273,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2223,6 +2274,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  		vm_kernel_slid_top = vm_prelink_einfo;
  	}
  
-+	kebab_code(6);
++	kebab_digit(6);
  	dynamic_memory_begin = ROUND_TWIG(dynamic_memory_begin);
  #if defined(KERNEL_INTEGRITY_CTRR) && defined(CONFIG_XNUPOST)
  	// reserve a 32MB region without permission overrides to use later for a CTRR unit test
-@@ -2251,7 +2302,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2251,7 +2303,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
      }
  #endif
  #endif
-+	kebab_code(7);
++	kebab_digit(7);
  	pmap_bootstrap(dynamic_memory_begin);
-+	kebab_code(8);
++	kebab_digit(8);
  
  	disable_preemption();
  
-@@ -2377,6 +2430,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+@@ -2377,6 +2431,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
  #endif
  	first_avail = avail_start;
  	patch_low_glo_static_region(args->topOfKernelData, avail_start - args->topOfKernelData);
-+	kebab_code(9);
++	kebab_digit(9);
  	enable_preemption();
  }
  
