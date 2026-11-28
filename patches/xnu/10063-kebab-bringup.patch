@@ -1500,7 +1500,7 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..dc1b461 100644
+index 8fe43b6..28f2671 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -341,11 +341,203 @@ arm_setup_pre_sign(void)
@@ -1845,23 +1845,22 @@ index 8fe43b6..dc1b461 100644
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -574,10 +795,26 @@ arm_init(
+@@ -574,10 +795,25 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
 +	kebab_digit(22);
 +	/*
-+	 * KEBAB: boot_args carries the frame buffer's *physical* address, but the
-+	 * video console dereferences it as a kernel virtual address (PE_create_console
-+	 * starts with check_for_panic_log(), which reads the head of VRAM).  Map the
-+	 * frame buffer into the kernel address space and hand that VA to PE_state.
++	 * KEBAB: boot_args carries the frame buffer's physical address.  The video
++	 * console's initialize_screen() treats v_baseAddr as a physical address only
++	 * when bit0 is set (the iBoot convention); otherwise it expects a kernel VA
++	 * and uses it as is.  Set the marker bit so XNU maps the buffer itself with
++	 * ml_io_map_unmappable() and the right cache attributes.
 +	 */
-+	if (PE_state.video.v_baseAddr != 0 && PE_state.video.v_baseAddr < 0x100000000ULL) {
-+		extern vm_offset_t ml_io_map(vm_map_offset_t phys_addr, vm_size_t size);
-+		vm_size_t fb_bytes = (vm_size_t)PE_state.video.v_rowBytes * PE_state.video.v_height;
++	if (PE_state.video.v_baseAddr != 0 && PE_state.video.v_baseAddr < 0x100000000ULL &&
++	    (PE_state.video.v_baseAddr & 1) == 0) {
++		PE_state.video.v_baseAddr |= 1;
 +		kebab_digit(23);
-+		PE_state.video.v_baseAddr = ml_io_map((vm_map_offset_t)PE_state.video.v_baseAddr, fb_bytes);
-+		kebab_digit(24);
 +	}
  	PE_create_console();
 +	kebab_digit(15);
@@ -1872,7 +1871,7 @@ index 8fe43b6..dc1b461 100644
  
  #if __arm64__
  #if DEBUG
-@@ -586,8 +823,10 @@ arm_init(
+@@ -586,8 +822,10 @@ arm_init(
  #endif
  
  	cpu_machine_idle_init(TRUE);
@@ -1883,7 +1882,7 @@ index 8fe43b6..dc1b461 100644
  
  #if __arm64__
  	extern bool cpu_config_correct;
-@@ -596,6 +835,7 @@ arm_init(
+@@ -596,6 +834,7 @@ arm_init(
  	}
  
  	ml_map_cpu_pio();
@@ -1891,7 +1890,7 @@ index 8fe43b6..dc1b461 100644
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(true);
-@@ -604,14 +844,17 @@ arm_init(
+@@ -604,14 +843,17 @@ arm_init(
  #endif
  
  	cpu_timebase_init(TRUE);
@@ -3094,12 +3093,40 @@ index 3ad743f..e7c7d4d 100644
  
  	// Mark this PE to be awake
  	uint32_t gicr_waker = gicr_read32(GICR_WAKER);
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index 433b6cd..d3899dd 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -516,6 +516,8 @@ PE_init_platform(boolean_t vm_initialized, void *args)
+ 	}
+ }
+ 
++extern void kebab_digit(unsigned int value);
++
+ void
+ PE_create_console(void)
+ {
+@@ -524,12 +526,14 @@ PE_create_console(void)
+ 	 * Do this before the VRAM is trashed.
+ 	 */
+ 	check_for_panic_log();
++	kebab_digit(25);
+ 
+ 	if (PE_state.video.v_display) {
+ 		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
+ 	} else {
+ 		PE_initialize_console(&PE_state.video, kPETextMode);
+ 	}
++	kebab_digit(26);
+ }
+ 
+ int
 diff --git a/pexpert/pexpert/arm64/KEBAB.h b/pexpert/pexpert/arm64/KEBAB.h
 new file mode 100644
-index 0000000..6928f98
+index 0000000..4677b07
 --- /dev/null
 +++ b/pexpert/pexpert/arm64/KEBAB.h
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,94 @@
 +/*
 + * Copyright (c) 2016 Apple Inc. All rights reserved.
 + */
@@ -3185,8 +3212,12 @@ index 0000000..6928f98
 +#define BCM2837_PUT32(addr, value) do { *((volatile uint32_t *) addr) = value; } while(0)
 +#define BCM2837_GET32(addr) *((volatile uint32_t *) addr)
 +
-+#define PLATFORM_PANIC_LOG_PADDR        0x3c0fc000
-+#define PLATFORM_PANIC_LOG_SIZE         16384        // 16kb
++/*
++ * KEBAB: no compile-time panic log address.  The value inherited from the
++ * BCM2837 header (0x3c0fc000) is a Raspberry Pi address; check_for_panic_log()
++ * maps it with ml_io_map_wcomb() and reads it, which faults on this board.
++ * Leaving it undefined makes the function use the device tree's /pram node.
++ */
 +#endif /* ! ASSEMBLER */
 +
 +#endif /* ! _PEXPERT_ARM_KEBAB_H */

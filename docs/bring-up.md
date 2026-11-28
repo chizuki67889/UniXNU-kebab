@@ -1349,3 +1349,22 @@ The fix keeps the kernel's own convention: map the frame buffer with
 `PE_state.video.v_baseAddr` with the returned VA before `PE_create_console()`.
 Marks 23/24 bracket the mapping so the next photo shows whether the map itself
 succeeds (`noBootLog89`).
+
+Update (11-28d): `check_for_panic_log()` was the real blocker at mark 22/23.
+`pexpert/pexpert/arm64/KEBAB.h` inherited two defines from the BCM2837 header
+this port started from:
+
+    #define PLATFORM_PANIC_LOG_PADDR  0x3c0fc000
+    #define PLATFORM_PANIC_LOG_SIZE   16384
+
+0x3c0fc000 is a Raspberry Pi address.  With the define present the function
+takes the `ml_io_map_wcomb(PLATFORM_PANIC_LOG_PADDR, ...)` path, maps that
+(nonexistent) physical range, reads it and bzeroes it - a fault on kebab.  The
+defines are removed so the function uses the device tree's `/pram` node and
+returns early when it is absent (build 93).
+
+Also note the framebuffer convention: `initialize_screen()` only treats
+`PE_state.video.v_baseAddr` as a physical address when bit0 is set (the iBoot
+marker); with bit0 clear it is used as a kernel virtual address.  The kernel now
+sets bit0 so XNU maps the buffer itself with `ml_io_map_unmappable()` and the
+correct cache attributes.
