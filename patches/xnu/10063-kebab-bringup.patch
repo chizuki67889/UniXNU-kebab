@@ -3036,7 +3036,7 @@ index dbddc01..ada897e 100644
  	} else {
  		/*
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
-index 0a9f261..8cf4472 100644
+index 0a9f261..baca502 100644
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
 @@ -429,11 +429,13 @@ kernel_bootstrap(void)
@@ -3117,7 +3117,7 @@ index 0a9f261..8cf4472 100644
  	code_signing_configuration(NULL, &cs_config);
  #if XNU_TARGET_OS_OSX && (DEVELOPMENT || DEBUG)
  	if (cs_config & CS_CONFIG_GET_OUT_OF_MY_WAY) {
-@@ -535,9 +548,11 @@ kernel_bootstrap(void)
+@@ -535,18 +548,23 @@ kernel_bootstrap(void)
  
  	kernel_bootstrap_log("task_init");
  	task_init();
@@ -3129,6 +3129,42 @@ index 0a9f261..8cf4472 100644
  
  	kernel_bootstrap_log("restartable_init");
  	restartable_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(45); }
+ 
+ 	kernel_bootstrap_log("workq_init");
+ 	workq_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(46); }
+ 
+ 	kernel_bootstrap_log("turnstiles_init");
+ 	turnstiles_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(47); }
+ 
+ 	kernel_bootstrap_log("mach_init_activity_id");
+ 	mach_init_activity_id();
+@@ -557,6 +575,7 @@ kernel_bootstrap(void)
+ 	/* initialize exceptions */
+ 	kernel_bootstrap_log("exception_init");
+ 	exception_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(48); }
+ 
+ #if CONFIG_SCHED_SFI
+ 	kernel_bootstrap_log("sfi_init");
+@@ -569,6 +588,7 @@ kernel_bootstrap(void)
+ 
+ 	kernel_bootstrap_log("kernel_thread_create");
+ 	result = kernel_thread_create((thread_continue_t)kernel_bootstrap_thread, NULL, MAXPRI_KERNEL, &thread);
++	{ extern void kebab_digit(unsigned int); kebab_digit(49); }
+ 
+ 	if (result != KERN_SUCCESS) {
+ 		panic("kernel_bootstrap: result = %08X", result);
+@@ -583,6 +603,7 @@ kernel_bootstrap(void)
+ 
+ 	kernel_bootstrap_log("load_context - done");
+ 	load_context(thread);
++	{ extern void kebab_digit(unsigned int); kebab_digit(50); }
+ 	/*NOTREACHED*/
+ }
+ 
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 index 0bb45c5..1ab7232 100644
 --- a/osfmk/vm/vm_shared_region.c

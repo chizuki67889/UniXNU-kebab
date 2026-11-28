@@ -1414,3 +1414,25 @@ is active.  Notes for the next session:
   not selected by `serial_init()`.
 * `kebab_bars()` still clears 8 MB per call; keep it for the early ladder only
   and use `kebab_digit()` after the console exists.
+
+Update (11-28g, end of session): `kernel_bootstrap` runs to its last statement.
+`noBootLog99` shows **49**:
+
+    45 restartable_init()      48 exception_init()
+    46 workq_init()            49 kernel_thread_create()
+    47 turnstiles_init()       50 (after load_context - never reached by design)
+
+So the Mach subsystems, the exception handler and the bootstrap thread are all
+in place; `load_context(thread)` then switches to `kernel_bootstrap_thread`.
+Whether that switch and the IOKit bring-up inside the thread work is the next
+question, and the answer needs marks inside `kernel_bootstrap_thread`.
+
+Next session:
+
+1. Put `kebab_digit()` marks at the top of `kernel_bootstrap_thread` and around
+   `PE_init_iokit`, `IOKitInitialize`, `machine_lockdown` and the driver match
+   loop.
+2. The kernel console still prints nothing to the panel; force
+   `disableConsoleOutput = FALSE` and make sure the serial console was not
+   selected, so panics become readable instead of a frozen digit.
+3. Keep the habit: edit the work tree, run `tmp/export-patch.sh`, then build.
