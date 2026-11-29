@@ -1459,3 +1459,22 @@ Still open: the kernel's own console text never reaches the panel even after
 digit writes.  Worth checking next: `console_is_serial()` /
 `switch_to_serial_console()` (serial_init() may have claimed the console) and
 the video console's `vc_initialize` path.
+
+Update (11-29b): `kperf_init_early()` was a hang, not a crash - it starts with
+`ml_wait_max_cpus()`, which never returns while only the boot CPU is online.
+It is skipped now, and the next blocker turned out to be deliberate:
+`bsd_init()` began with
+
+    kebab_bsd_mark(16);
+    panic("KEBAB PANIC TEST");
+
+a leftover probe from the earlier bring-up.  It is removed (build 103), so the
+kernel now enters the BSD side for real.
+
+The BSD side had its own marker channel, `kebab_bsd_mark()`, which paints
+coloured bands through `kebab_fb_va` / `kebab_fb_band`.  Those globals are
+filled by the GIC stub and are zero here, so every BSD mark was dead.  They now
+call `kebab_digit()` instead (70 at bsd_init entry, 71 after `throttle_init`,
+72 after `dev_kmem_init`, 73 after `kauth_init`, 74 after the kernel proc is
+set up, 75 in the later root-mount path), which shows exactly how far the BSD
+initialisation gets.

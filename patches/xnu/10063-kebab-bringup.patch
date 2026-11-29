@@ -960,7 +960,7 @@ index 0000000..33d1176
 +}
 +#endif /* __arm64__ */
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index bb558ee..4139519 100644
+index bb558ee..152b2a3 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -203,6 +203,35 @@
@@ -999,23 +999,24 @@ index bb558ee..4139519 100644
  void * get_user_regs(thread_t);         /* XXX kludge for <machine/thread.h> */
  void IOKitInitializeTime(void);         /* XXX */
  void IOSleep(unsigned int);             /* XXX */
-@@ -487,6 +516,11 @@ bsd_init(void)
+@@ -487,6 +516,12 @@ bsd_init(void)
  		.p_csflags = CS_VALID,
  	};
  	struct task_ro_data kerntask_ro_data = { };
 +
 +	/* Binary GIC/timer stub is installed; enable IRQs only now. */
 +	ml_set_interrupts_enabled(TRUE);
-+	kebab_bsd_mark(16);
-+	panic("KEBAB PANIC TEST");
++	{ extern void kebab_digit(unsigned int); kebab_digit(70); }
++	/* KEBAB: the bring-up used to panic here to prove the panic path worked;
++	 * the path is proven, so the kernel continues into bsd_init. */
  #if CONFIG_NETBOOT || CONFIG_IMAGEBOOT
  	boolean_t       netboot = FALSE;
  #endif
-@@ -504,17 +538,21 @@ bsd_init(void)
+@@ -504,17 +539,21 @@ bsd_init(void)
  #endif
  
  	throttle_init();
-+	kebab_bsd_mark(14);
++	{ extern void kebab_digit(unsigned int); kebab_digit(71); }
  
 -	printf(copyright);
 +	/* Bring-up: no serial or video console exists at bsd_init; skip the
@@ -1026,27 +1027,27 @@ index bb558ee..4139519 100644
  	dev_kmem_init();
  #endif
  
-+	kebab_bsd_mark(15);
++	{ extern void kebab_digit(unsigned int); kebab_digit(72); }
  	/* Initialize kauth subsystem before instancing the first credential */
  	bsd_init_kprintf("calling kauth_init\n");
  	kauth_init();
-+	kebab_bsd_mark(17);
++	{ extern void kebab_digit(unsigned int); kebab_digit(73); }
  
  	/* kernel_task->proc = kernproc; */
  	set_bsdtask_info(kernel_task, (void *)kernproc);
-@@ -539,6 +577,7 @@ bsd_init(void)
+@@ -539,6 +578,7 @@ bsd_init(void)
  	kauth_cred_set(&kernproc_ro_data.p_ucred.__smr_ptr, vfs_context0.vc_ucred);
  	kernproc->p_proc_ro = proc_ro_alloc(kernproc, &kernproc_ro_data,
  	    kernel_task, &kerntask_ro_data);
-+	kebab_bsd_mark(18);
++	{ extern void kebab_digit(unsigned int); kebab_digit(74); }
  
  	/* give kernproc a name */
  	bsd_init_kprintf("calling process_name\n");
-@@ -883,6 +922,7 @@ bsd_init(void)
+@@ -883,6 +923,7 @@ bsd_init(void)
  
  		bsd_init_kprintf("calling setconf\n");
  		setconf();
-+		kebab_bsd_mark(19);
++		{ extern void kebab_digit(unsigned int); kebab_digit(75); }
  #if CONFIG_NETBOOT
  		netboot = (mountroot == netboot_mountroot);
  #endif
