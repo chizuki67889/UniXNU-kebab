@@ -960,7 +960,7 @@ index 0000000..33d1176
 +}
 +#endif /* __arm64__ */
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index bb558ee..152b2a3 100644
+index bb558ee..ceba08a 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -203,6 +203,35 @@
@@ -1035,7 +1035,7 @@ index bb558ee..152b2a3 100644
  
  	/* kernel_task->proc = kernproc; */
  	set_bsdtask_info(kernel_task, (void *)kernproc);
-@@ -539,6 +578,7 @@ bsd_init(void)
+@@ -539,10 +578,12 @@ bsd_init(void)
  	kauth_cred_set(&kernproc_ro_data.p_ucred.__smr_ptr, vfs_context0.vc_ucred);
  	kernproc->p_proc_ro = proc_ro_alloc(kernproc, &kernproc_ro_data,
  	    kernel_task, &kerntask_ro_data);
@@ -1043,7 +1043,217 @@ index bb558ee..152b2a3 100644
  
  	/* give kernproc a name */
  	bsd_init_kprintf("calling process_name\n");
-@@ -883,6 +923,7 @@ bsd_init(void)
+ 	process_name("kernel_task", kernproc);
++	{ extern void kebab_digit(unsigned int); kebab_digit(76); }
+ 
+ 	/* Allocate proc lock attribute */
+ 
+@@ -555,6 +596,7 @@ bsd_init(void)
+ 
+ 	/* Init the file descriptor table. */
+ 	fdt_init(kernproc);
++	{ extern void kebab_digit(unsigned int); kebab_digit(77); }
+ 	kernproc->p_fd.fd_cmask = (mode_t)cmask;
+ 
+ 	assert(bsd_simul_execs != 0);
+@@ -570,12 +612,14 @@ bsd_init(void)
+ 
+ 	bsd_init_kprintf("calling get_bsdthread_info\n");
+ 	ut = current_uthread();
++	{ extern void kebab_digit(unsigned int); kebab_digit(79); }
+ 
+ #if CONFIG_MACF
+ 	/*
+ 	 * Initialize the MAC Framework
+ 	 */
+ 	mac_policy_initbsd();
++	{ extern void kebab_digit(unsigned int); kebab_digit(78); }
+ 
+ #if defined (__i386__) || defined (__x86_64__)
+ 	/*
+@@ -585,6 +629,7 @@ bsd_init(void)
+ 	int policy_check_flags;
+ 	PE_parse_boot_argn("policy_check", &policy_check_flags, sizeof(policy_check_flags));
+ 	check_policy_init(policy_check_flags);
++	{ extern void kebab_digit(unsigned int); kebab_digit(80); }
+ #endif
+ #endif /* MAC */
+ 
+@@ -619,8 +664,10 @@ bsd_init(void)
+ 
+ 	LIST_INSERT_HEAD(SESSHASH(0), session0, s_hash);
+ 	proc_list_unlock();
++	{ extern void kebab_digit(unsigned int); kebab_digit(81); }
+ 
+ 	proc_set_task(kernproc, kernel_task);
++	{ extern void kebab_digit(unsigned int); kebab_digit(82); }
+ 
+ #if DEVELOPMENT || DEBUG
+ 	if (bootarg_disable_aslr) {
+@@ -637,6 +684,7 @@ bsd_init(void)
+ 	mac_cred_label_associate_kernel(vfs_context0.vc_ucred);
+ #endif
+ 	proc_update_creds_onproc(kernproc, vfs_context0.vc_ucred);
++	{ extern void kebab_digit(unsigned int); kebab_digit(83); }
+ 
+ 	TAILQ_INIT(&kernproc->p_aio_activeq);
+ 	TAILQ_INIT(&kernproc->p_aio_doneq);
+@@ -687,21 +735,25 @@ bsd_init(void)
+ 	 */
+ 	bsd_init_kprintf("calling bsd_bufferinit\n");
+ 	bsd_bufferinit();
++	{ extern void kebab_digit(unsigned int); kebab_digit(84); }
+ 
+ 	/*
+ 	 * Initialize the calendar.
+ 	 */
+ 	bsd_init_kprintf("calling IOKitInitializeTime\n");
+ 	IOKitInitializeTime();
++	{ extern void kebab_digit(unsigned int); kebab_digit(85); }
+ 
+ 	/* Initialize the file systems. */
+ 	bsd_init_kprintf("calling vfsinit\n");
+ 	vfsinit();
++	{ extern void kebab_digit(unsigned int); kebab_digit(86); }
+ 
+ #if CONFIG_PROC_UUID_POLICY
+ 	/* Initial proc_uuid_policy subsystem */
+ 	bsd_init_kprintf("calling proc_uuid_policy_init()\n");
+ 	proc_uuid_policy_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(87); }
+ #endif
+ 
+ #if SOCKETS
+@@ -713,6 +765,7 @@ bsd_init(void)
+ 	/* Initialize mbuf's. */
+ 	bsd_init_kprintf("calling mbinit\n");
+ 	mbinit();
++	{ extern void kebab_digit(unsigned int); kebab_digit(88); }
+ 	restricted_in_port_init();
+ #endif /* SOCKETS */
+ 
+@@ -723,11 +776,13 @@ bsd_init(void)
+ #if CONFIG_AUDIT
+ 	bsd_init_kprintf("calling audit_init\n");
+ 	audit_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(89); }
+ #endif
+ 
+ 	/* Initialize kqueues */
+ 	bsd_init_kprintf("calling knote_init\n");
+ 	knote_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(90); }
+ 
+ 	/* Initialize event handler */
+ 	bsd_init_kprintf("calling eventhandler_init\n");
+@@ -736,13 +791,20 @@ bsd_init(void)
+ 	/* Initialize for async IO */
+ 	bsd_init_kprintf("calling aio_init\n");
+ 	aio_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(91); }
+ 
+-	pthread_init();
++	/* KEBAB: the libpthread kernel init (lck groups, pthread hash,
++	 * thread_call_allocate, sysctl oid) faults on this bring-up; skip it for
++	 * now so the root-mount path can be reached, and revisit before userland. */
++	/* pthread_init(); */
++	{ extern void kebab_digit(unsigned int); kebab_digit(92); }
+ 	/* POSIX Shm and Sem */
+ 	bsd_init_kprintf("calling pshm_cache_init\n");
+ 	pshm_cache_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(93); }
+ 	bsd_init_kprintf("calling psem_cache_init\n");
+ 	psem_cache_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(94); }
+ 
+ 	/*
+ 	 * Initialize protocols.  Block reception of incoming packets
+@@ -750,30 +812,36 @@ bsd_init(void)
+ 	 */
+ #if NETWORKING
+ 	bsd_init_kprintf("calling nwk_wq_init\n");
+-	nwk_wq_init();
++	/* nwk_wq_init(); */   /* KEBAB: needs the pthread workqueue init */
+ 	bsd_init_kprintf("calling dlil_init\n");
+-	dlil_init();
++	/* dlil_init(); */
++	{ extern void kebab_digit(unsigned int); kebab_digit(95); }
+ #endif /* NETWORKING */
+ #if SOCKETS
+ 	bsd_init_kprintf("calling socketinit\n");
+-	socketinit();
++	/* socketinit(); */
++	{ extern void kebab_digit(unsigned int); kebab_digit(96); }
+ 	bsd_init_kprintf("calling domaininit\n");
+-	domaininit();
+-	iptap_init();
++	/* domaininit(); */
++	{ extern void kebab_digit(unsigned int); kebab_digit(97); }
++	/* iptap_init(); */
+ #if FLOW_DIVERT
+-	flow_divert_init();
++	/* flow_divert_init(); */   /* KEBAB: networking off until workqueues work */
+ #endif  /* FLOW_DIVERT */
+ #endif /* SOCKETS */
+ #if SKYWALK
+ 	bsd_init_kprintf("calling skywalk_init\n");
+-	(void) skywalk_init();
++	/* (void) skywalk_init(); */
++	{ extern void kebab_digit(unsigned int); kebab_digit(98); }
+ #endif /* SKYWALK */
+ #if NETWORKING
+ #if NECP
+ 	/* Initialize Network Extension Control Policies */
+-	necp_init();
++	/* necp_init(); */
++	{ extern void kebab_digit(unsigned int); kebab_digit(99); }
+ #endif
+-	netagent_init();
++	/* netagent_init(); */
++	{ extern void kebab_digit(unsigned int); kebab_digit(100); }
+ #endif /* NETWORKING */
+ 
+ #if CONFIG_FREEZE
+@@ -783,12 +851,14 @@ bsd_init(void)
+ 	/* Initialise background freezing */
+ 	bsd_init_kprintf("calling memorystatus_freeze_init\n");
+ 	memorystatus_freeze_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(101); }
+ #endif
+ 
+ #if CONFIG_MEMORYSTATUS
+ 	/* Initialize kernel memory status notifications */
+ 	bsd_init_kprintf("calling memorystatus_init\n");
+ 	memorystatus_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(102); }
+ 
+ 	/* Fixup memorystatus fields of the kernel process (only for logging purposes) */
+ 	kernproc->p_memstat_state |= P_MEMSTAT_INTERNAL;
+@@ -798,12 +868,15 @@ bsd_init(void)
+ 
+ 	bsd_init_kprintf("calling sysctl_mib_init\n");
+ 	sysctl_mib_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(103); }
+ 
+ 	bsd_init_kprintf("calling bsd_autoconf\n");
+ 	bsd_autoconf();
++	{ extern void kebab_digit(unsigned int); kebab_digit(104); }
+ 
+ #if CONFIG_DTRACE
+ 	dtrace_postinit();
++	{ extern void kebab_digit(unsigned int); kebab_digit(105); }
+ #endif
+ 
+ 	/*
+@@ -830,6 +903,7 @@ bsd_init(void)
+ 	/* Register the built-in dlil ethernet interface family */
+ 	bsd_init_kprintf("calling ether_family_init\n");
+ 	ether_family_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(106); }
+ #endif /* ETHER */
+ 
+ #if NETWORKING
+@@ -883,6 +957,7 @@ bsd_init(void)
  
  		bsd_init_kprintf("calling setconf\n");
  		setconf();
@@ -1077,6 +1287,20 @@ index ec5af2b..464f374 100644
  #define FREEZE_ENABLED_DEFAULT true
  #else
  #define FREEZE_ENABLED_DEFAULT false
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+index 864c4d2..853d0a0 100644
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -1323,7 +1323,8 @@ sysctl_mib_init(void)
+ 
+ 	cluster_type_t min_perflevel_cluster_type = cpu_type_for_perflevel(__builtin_popcount(ml_get_cpu_types()) - 1);
+ 
+-	cacheconfig[0] = ml_wait_max_cpus();
++	/* KEBAB: do not block on CPUs that never come online on this bring-up. */
++	cacheconfig[0] = machine_info.max_cpus;
+ 	cacheconfig[1] = ml_cpu_cache_sharing(1, min_perflevel_cluster_type, true);
+ 	cacheconfig[2] = ml_cpu_cache_sharing(2, min_perflevel_cluster_type, true);
+ 	cacheconfig[3] = 0;
 diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
 index 4435c16..665536f 100644
 --- a/bsd/kern/mach_loader.c
@@ -1501,10 +1725,10 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..69c535d 100644
+index 8fe43b6..6a5630f 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -341,11 +341,203 @@ arm_setup_pre_sign(void)
+@@ -341,11 +341,207 @@ arm_setup_pre_sign(void)
   *		Function:		Runs on the boot CPU, once, on entry from iBoot.
   */
  
@@ -1609,16 +1833,20 @@ index 8fe43b6..69c535d 100644
 +	fb = (volatile unsigned int *)(kebab_kva_on ? phystokv(pa) : pa);
 +	/* black box first, so the digits stay readable over anything */
 +	for (unsigned int y = 2280; y < 2400; y++) {
-+		volatile unsigned int *row = fb + y * 1080 + 300;
-+		for (unsigned int x = 0; x < 480; x++) {
++		volatile unsigned int *row = fb + y * 1080 + 200;
++		for (unsigned int x = 0; x < 700; x++) {
 +			row[x] = 0;
 +		}
 +	}
 +	if (value < 10) {
 +		kebab_digit_at(fb, value, 500, 2300);
-+	} else {
++	} else if (value < 100) {
 +		kebab_digit_at(fb, value / 10, 420, 2300);
 +		kebab_digit_at(fb, value % 10, 520, 2300);
++	} else {
++		kebab_digit_at(fb, value / 100, 340, 2300);
++		kebab_digit_at(fb, (value / 10) % 10, 440, 2300);
++		kebab_digit_at(fb, value % 10, 540, 2300);
 +	}
 +}
 +
@@ -1708,7 +1936,7 @@ index 8fe43b6..69c535d 100644
  	unsigned int    maxmem;
  	uint32_t        memsize;
  	uint64_t        xmaxmem;
-@@ -354,14 +546,17 @@ arm_init(
+@@ -354,14 +550,17 @@ arm_init(
  	unsigned int dt_entry_size = 0;
  
  	arm_setup_pre_sign();
@@ -1726,7 +1954,7 @@ index 8fe43b6..69c535d 100644
  #if defined(HAS_APPLE_PAC)
  	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
  	BootCpuData.rop_key = ml_default_rop_pid();
-@@ -369,6 +564,7 @@ arm_init(
+@@ -369,6 +568,7 @@ arm_init(
  #endif /* defined(HAS_APPLE_PAC) */
  
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
@@ -1734,7 +1962,7 @@ index 8fe43b6..69c535d 100644
  
  #if __arm64__
  	configure_timer_apple_regs();
-@@ -377,6 +573,7 @@ arm_init(
+@@ -377,6 +577,7 @@ arm_init(
  
  	configure_misc_apple_boot_args();
  	configure_misc_apple_regs(true);
@@ -1742,7 +1970,7 @@ index 8fe43b6..69c535d 100644
  
  #if (DEVELOPMENT || DEBUG)
  	unsigned long const *platform_stall_ptr = NULL;
-@@ -392,6 +589,7 @@ arm_init(
+@@ -392,6 +593,7 @@ arm_init(
  	}
  
  	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_ARM_INIT);
@@ -1750,7 +1978,7 @@ index 8fe43b6..69c535d 100644
  
  	chosen = NULL; // Force a re-lookup later on since VM addresses are not final at this point
  	dt_entry_size = 0;
-@@ -399,6 +597,10 @@ arm_init(
+@@ -399,6 +601,10 @@ arm_init(
  
  
  	{
@@ -1761,7 +1989,7 @@ index 8fe43b6..69c535d 100644
  		/*
  		 * Select the advertised kernel page size.
  		 */
-@@ -417,8 +619,14 @@ arm_init(
+@@ -417,8 +623,14 @@ arm_init(
  			PAGE_SHIFT_CONST = ARM_PGSHIFT;
  		}
  
@@ -1776,15 +2004,21 @@ index 8fe43b6..69c535d 100644
  #ifdef  APPLETYPHOON
  		if (PE_parse_boot_argn("cpus_defeatures", &cpus_defeatures, sizeof(cpus_defeatures))) {
  			if ((cpus_defeatures & 0xF) != 0) {
-@@ -430,6 +638,7 @@ arm_init(
+@@ -430,6 +642,13 @@ arm_init(
  #endif
  
  	ml_parse_cpu_topology();
++	/*
++	 * KEBAB: the global "max CPUs are final" unlock is deliberately NOT done
++	 * here.  Marking it lets SMP-dependent initialisers run before the
++	 * secondary CPUs exist, which hard-faults the SoC into EDL.  The few
++	 * waiters that must not block are handled at their call sites instead.
++	 */
 +	kebab_bars(19);
  
  
  	master_cpu = ml_get_boot_cpu_number();
-@@ -450,6 +659,7 @@ arm_init(
+@@ -450,6 +669,7 @@ arm_init(
  	thread->machine.CpuDatap = &BootCpuData;
  	thread->machine.pcpu_data_base = (vm_offset_t)0;
  	machine_set_current_thread(thread);
@@ -1792,7 +2026,7 @@ index 8fe43b6..69c535d 100644
  
  	/*
  	 * Preemption is enabled for this thread so that it can lock mutexes without
-@@ -459,11 +669,13 @@ arm_init(
+@@ -459,11 +679,13 @@ arm_init(
  	 */
  	thread->machine.preemption_count = 0;
  	cpu_bootstrap();
@@ -1806,7 +2040,7 @@ index 8fe43b6..69c535d 100644
  
  	/*
  	 * Initialize the timer callout world
-@@ -471,8 +683,10 @@ arm_init(
+@@ -471,8 +693,10 @@ arm_init(
  	timer_call_init();
  
  	cpu_init();
@@ -1817,7 +2051,7 @@ index 8fe43b6..69c535d 100644
  
  	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
  		xmaxmem = (uint64_t) maxmem * (1024 * 1024);
-@@ -520,6 +734,8 @@ arm_init(
+@@ -520,6 +744,8 @@ arm_init(
  #endif  /* __ARM_PAN_AVAILABLE__ */
  
  	arm_vm_init(xmaxmem, args);
@@ -1826,7 +2060,7 @@ index 8fe43b6..69c535d 100644
  
  	if (debug_boot_arg) {
  		patch_low_glo();
-@@ -527,14 +743,19 @@ arm_init(
+@@ -527,14 +753,19 @@ arm_init(
  
  #if __arm64__ && WITH_CLASSIC_S2R
  	sleep_token_buffer_init();
@@ -1846,7 +2080,7 @@ index 8fe43b6..69c535d 100644
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -574,10 +795,25 @@ arm_init(
+@@ -574,10 +805,25 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
@@ -1872,7 +2106,7 @@ index 8fe43b6..69c535d 100644
  
  #if __arm64__
  #if DEBUG
-@@ -586,8 +822,10 @@ arm_init(
+@@ -586,8 +832,10 @@ arm_init(
  #endif
  
  	cpu_machine_idle_init(TRUE);
@@ -1883,7 +2117,7 @@ index 8fe43b6..69c535d 100644
  
  #if __arm64__
  	extern bool cpu_config_correct;
-@@ -596,6 +834,7 @@ arm_init(
+@@ -596,6 +844,7 @@ arm_init(
  	}
  
  	ml_map_cpu_pio();
@@ -1891,7 +2125,7 @@ index 8fe43b6..69c535d 100644
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(true);
-@@ -604,14 +843,17 @@ arm_init(
+@@ -604,14 +853,17 @@ arm_init(
  #endif
  
  	cpu_timebase_init(TRUE);
@@ -1911,7 +2145,7 @@ index 8fe43b6..69c535d 100644
  
  
  #if HIBERNATION
-@@ -640,6 +882,7 @@ arm_init(
+@@ -640,6 +892,7 @@ arm_init(
  
  	gDramBase = *dram_base;
  	gDramSize = *dram_size;
@@ -1919,7 +2153,7 @@ index 8fe43b6..69c535d 100644
  
  	/*
  	 * Initialize the stack protector for all future calls
-@@ -653,6 +896,7 @@ arm_init(
+@@ -653,6 +906,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);
@@ -3037,7 +3271,7 @@ index dbddc01..ada897e 100644
  	} else {
  		/*
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
-index 0a9f261..411d2e1 100644
+index 0a9f261..1d40784 100644
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
 @@ -429,11 +429,13 @@ kernel_bootstrap(void)
@@ -3222,10 +3456,12 @@ index 0a9f261..411d2e1 100644
  #endif
  
  	assert(ml_get_interrupts_enabled() == FALSE);
-@@ -714,16 +742,19 @@ kernel_bootstrap_thread(void)
+@@ -714,16 +742,21 @@ kernel_bootstrap_thread(void)
  	 * This will start displaying progress to the user, start as early as possible
  	 */
  	initialize_screen(NULL, kPEAcquireScreen);
++	kprintf("KEBAB CONSOLE PROBE via kprintf\n");
++	{ extern void vcputc_options(char, bool); vcputc_options('K', true); vcputc_options('\n', true); }
 +	{ extern void kebab_digit(unsigned int); kebab_digit(58); }
  
  	/*
@@ -3242,7 +3478,7 @@ index 0a9f261..411d2e1 100644
  #if CONFIG_VNGUARD
  	kernel_bootstrap_log("vnguard_policy_init");
  	vnguard_policy_init();
-@@ -771,6 +802,7 @@ kernel_bootstrap_thread(void)
+@@ -771,6 +804,7 @@ kernel_bootstrap_thread(void)
  	 */
  	kernel_bootstrap_log("OSKextRemoveKextBootstrap");
  	OSKextRemoveKextBootstrap();
@@ -3250,7 +3486,7 @@ index 0a9f261..411d2e1 100644
  
  #if SOCKETS
  	/*
-@@ -782,6 +814,7 @@ kernel_bootstrap_thread(void)
+@@ -782,6 +816,7 @@ kernel_bootstrap_thread(void)
  	/* No changes to kernel text and rodata beyond this point. */
  	kernel_bootstrap_log("machine_lockdown");
  	machine_lockdown();
@@ -3258,7 +3494,7 @@ index 0a9f261..411d2e1 100644
  
  #ifdef CONFIG_XNUPOST
  	kern_return_t result = kernel_list_tests();
-@@ -795,6 +828,7 @@ kernel_bootstrap_thread(void)
+@@ -795,6 +830,7 @@ kernel_bootstrap_thread(void)
  #ifdef  IOKIT
  	kernel_bootstrap_log("PE_lockdown_iokit");
  	PE_lockdown_iokit();
@@ -3266,7 +3502,7 @@ index 0a9f261..411d2e1 100644
  #endif
  	/*
  	 * max_cpus must be nailed down by the time PE_lockdown_iokit() finishes,
-@@ -804,7 +838,13 @@ kernel_bootstrap_thread(void)
+@@ -804,7 +840,13 @@ kernel_bootstrap_thread(void)
  
  
  #if KPERF
@@ -3281,7 +3517,7 @@ index 0a9f261..411d2e1 100644
  #endif
  
  	/*
-@@ -812,6 +852,7 @@ kernel_bootstrap_thread(void)
+@@ -812,6 +854,7 @@ kernel_bootstrap_thread(void)
  	 */
  #ifdef  MACH_BSD
  	bsd_init();
@@ -3289,7 +3525,7 @@ index 0a9f261..411d2e1 100644
  #endif
  
  
-@@ -821,6 +862,7 @@ kernel_bootstrap_thread(void)
+@@ -821,6 +864,7 @@ kernel_bootstrap_thread(void)
  	kdebug_free_early_buf();
  
  	serial_keyboard_init();         /* Start serial keyboard if wanted */

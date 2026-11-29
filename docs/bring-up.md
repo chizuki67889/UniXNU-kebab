@@ -1478,3 +1478,48 @@ call `kebab_digit()` instead (70 at bsd_init entry, 71 after `throttle_init`,
 72 after `dev_kmem_init`, 73 after `kauth_init`, 74 after the kernel proc is
 set up, 75 in the later root-mount path), which shows exactly how far the BSD
 initialisation gets.
+
+Update (11-29c): the BSD half of `bsd_init` is mapped with three-digit marks.
+Progress and the blockers found, in order:
+
+    70 bsd_init entry            84 bsd_bufferinit()
+    71 throttle_init()           85 IOKitInitializeTime()
+    72 dev_kmem_init()           86 vfsinit()
+    73 kauth_init()              88 mbinit()
+    74 kernel proc set up        89 audit_init()
+    76 process_name()            90 knote_init()
+    77 fdt_init()                91 aio_init()
+    78 mac_policy_initbsd()      92 (after pthread_init)
+    80 check_policy_init()       94 psem_cache_init()
+    81 proc_list_unlock()        97 (after the networking block)
+    82 proc_set_task()          102 memorystatus_init()
+    83 proc_update_creds_onproc()
+
+Blockers:
+
+* `pthread_init()` faults inside the libpthread kernel init (lock groups,
+  pthread hash, `thread_call_allocate`, sysctl oid).  Skipped for now; the
+  networking init (`nwk_wq_init`, `dlil_init`, `socketinit`, `domaininit`,
+  `skywalk_init`, `necp_init`, `netagent_init`) depends on it and is skipped
+  as well until pthreads work.
+* `sysctl_mib_init()` calls `ml_wait_max_cpus()` and hangs forever because the
+  secondary CPUs never come online on this bring-up - the same root cause as
+  the earlier `kperf_init_early()` hang.
+
+Warning from build 114: unblocking `ml_wait_max_cpus()` *globally* (calling
+`ml_set_max_cpus()` right after `ml_parse_cpu_topology()`) is wrong.  It lets
+SMP-dependent initialisers run before the secondary CPUs exist, the SoC
+hard-faults, and the phone drops into EDL/900E.  The fix is now local:
+`sysctl_mib_init()` uses `machine_info.max_cpus` without waiting, and the
+global unlock is gone.
+
+Build 115 also adds a console probe right after
+`initialize_screen(NULL, kPEAcquireScreen)`:
+
+    kprintf("KEBAB CONSOLE PROBE via kprintf\n");
+    vcputc_options('K', true);
+
+If the K appears but the kprintf text does not, the console ring buffer or
+`disableConsoleOutput` is at fault; if neither appears, `vcputc_options` is not
+reaching the frame buffer.  Knowing this makes the remaining panics readable
+instead of a blind digit chase.
