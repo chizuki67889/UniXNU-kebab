@@ -1436,3 +1436,26 @@ Next session:
    `disableConsoleOutput = FALSE` and make sure the serial console was not
    selected, so panics become readable instead of a frozen digit.
 3. Keep the habit: edit the work tree, run `tmp/export-patch.sh`, then build.
+
+Update (11-29): `kernel_bootstrap_thread` runs into the BSD stage.   Marks
+
+    51 thread entry            59 vm_commpage_text_init()
+    52 idle_thread_create()    60 mac_policy_initmach()
+    53 sched_startup()         61 OSKextRemoveKextBootstrap()
+    54 STARTUP_SUB_THREAD_CALL  62 machine_lockdown()
+    55 mapping_adjust()        63 PE_lockdown_iokit()
+    56 STARTUP_SUB_SYSCTL
+    57 PE_init_iokit()          -> the platform expert comes up
+    58 initialize_screen(kPEAcquireScreen)
+
+and the panel stops at **63**: `kperf_init_early()` hangs, because its first
+statement is `ml_wait_max_cpus()`, which never returns while only the boot CPU
+is online (the secondary CPUs are not started on this bring-up).  kperf is
+optional, so the call is skipped for now (build 102); mark 64 now sits right
+after where it was.
+
+Still open: the kernel's own console text never reaches the panel even after
+`initialize_screen(kPEAcquireScreen)`, although the frame buffer takes the
+digit writes.  Worth checking next: `console_is_serial()` /
+`switch_to_serial_console()` (serial_init() may have claimed the console) and
+the video console's `vc_initialize` path.

@@ -3036,7 +3036,7 @@ index dbddc01..ada897e 100644
  	} else {
  		/*
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
-index 0a9f261..baca502 100644
+index 0a9f261..411d2e1 100644
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
 @@ -429,11 +429,13 @@ kernel_bootstrap(void)
@@ -3164,6 +3164,137 @@ index 0a9f261..baca502 100644
 +	{ extern void kebab_digit(unsigned int); kebab_digit(50); }
  	/*NOTREACHED*/
  }
+ 
+@@ -600,6 +621,7 @@ static void
+ kernel_bootstrap_thread(void)
+ {
+ 	processor_t processor = current_processor();
++	{ extern void kebab_digit(unsigned int); kebab_digit(51); }
+ 
+ #if (DEVELOPMENT || DEBUG)
+ 	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_KERNEL_BOOTSTRAP);
+@@ -610,6 +632,7 @@ kernel_bootstrap_thread(void)
+ 	 * Create the idle processor thread.
+ 	 */
+ 	idle_thread_create(processor);
++	{ extern void kebab_digit(unsigned int); kebab_digit(52); }
+ 
+ 	/*
+ 	 * N.B. Do not stick anything else
+@@ -619,6 +642,7 @@ kernel_bootstrap_thread(void)
+ 	 */
+ 	kernel_bootstrap_thread_log("sched_startup");
+ 	sched_startup();
++	{ extern void kebab_digit(unsigned int); kebab_digit(53); }
+ 
+ 	/*
+ 	 * Thread lifecycle maintenance (teardown, stack allocation)
+@@ -630,6 +654,7 @@ kernel_bootstrap_thread(void)
+ 	 * Thread callout service.
+ 	 */
+ 	kernel_startup_initialize_upto(STARTUP_SUB_THREAD_CALL);
++	{ extern void kebab_digit(unsigned int); kebab_digit(54); }
+ 
+ 	/*
+ 	 * Remain on current processor as
+@@ -643,6 +668,7 @@ kernel_bootstrap_thread(void)
+ 	 */
+ 	kernel_bootstrap_thread_log("mapping_adjust");
+ 	mapping_adjust();
++	{ extern void kebab_digit(unsigned int); kebab_digit(55); }
+ 
+ 	/*
+ 	 *	Create the clock service.
+@@ -677,6 +703,7 @@ kernel_bootstrap_thread(void)
+ #endif
+ 
+ 	kernel_startup_initialize_upto(STARTUP_SUB_SYSCTL);
++	{ extern void kebab_digit(unsigned int); kebab_digit(56); }
+ 
+ 	/*
+ 	 * Initialize the globals used for permuting kernel
+@@ -694,6 +721,7 @@ kernel_bootstrap_thread(void)
+ #ifdef  IOKIT
+ 	kernel_bootstrap_log("PE_init_iokit");
+ 	PE_init_iokit();
++	{ extern void kebab_digit(unsigned int); kebab_digit(57); }
+ #endif
+ 
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+@@ -714,16 +742,19 @@ kernel_bootstrap_thread(void)
+ 	 * This will start displaying progress to the user, start as early as possible
+ 	 */
+ 	initialize_screen(NULL, kPEAcquireScreen);
++	{ extern void kebab_digit(unsigned int); kebab_digit(58); }
+ 
+ 	/*
+ 	 *	Initialize the shared region module.
+ 	 */
+ 	vm_commpage_init();
+ 	vm_commpage_text_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(59); }
+ 
+ #if CONFIG_MACF
+ 	kernel_bootstrap_log("mac_policy_initmach");
+ 	mac_policy_initmach();
++	{ extern void kebab_digit(unsigned int); kebab_digit(60); }
+ #if CONFIG_VNGUARD
+ 	kernel_bootstrap_log("vnguard_policy_init");
+ 	vnguard_policy_init();
+@@ -771,6 +802,7 @@ kernel_bootstrap_thread(void)
+ 	 */
+ 	kernel_bootstrap_log("OSKextRemoveKextBootstrap");
+ 	OSKextRemoveKextBootstrap();
++	{ extern void kebab_digit(unsigned int); kebab_digit(61); }
+ 
+ #if SOCKETS
+ 	/*
+@@ -782,6 +814,7 @@ kernel_bootstrap_thread(void)
+ 	/* No changes to kernel text and rodata beyond this point. */
+ 	kernel_bootstrap_log("machine_lockdown");
+ 	machine_lockdown();
++	{ extern void kebab_digit(unsigned int); kebab_digit(62); }
+ 
+ #ifdef CONFIG_XNUPOST
+ 	kern_return_t result = kernel_list_tests();
+@@ -795,6 +828,7 @@ kernel_bootstrap_thread(void)
+ #ifdef  IOKIT
+ 	kernel_bootstrap_log("PE_lockdown_iokit");
+ 	PE_lockdown_iokit();
++	{ extern void kebab_digit(unsigned int); kebab_digit(63); }
+ #endif
+ 	/*
+ 	 * max_cpus must be nailed down by the time PE_lockdown_iokit() finishes,
+@@ -804,7 +838,13 @@ kernel_bootstrap_thread(void)
+ 
+ 
+ #if KPERF
+-	kperf_init_early();
++	/*
++	 * KEBAB: kperf_init_early() starts with ml_wait_max_cpus(), which never
++	 * returns while only the boot CPU is online - and on this bring-up the
++	 * other CPUs are not started at all.  Skip it; kperf is optional.
++	 */
++	/* kperf_init_early(); */
++	{ extern void kebab_digit(unsigned int); kebab_digit(64); }
+ #endif
+ 
+ 	/*
+@@ -812,6 +852,7 @@ kernel_bootstrap_thread(void)
+ 	 */
+ #ifdef  MACH_BSD
+ 	bsd_init();
++	{ extern void kebab_digit(unsigned int); kebab_digit(65); }
+ #endif
+ 
+ 
+@@ -821,6 +862,7 @@ kernel_bootstrap_thread(void)
+ 	kdebug_free_early_buf();
+ 
+ 	serial_keyboard_init();         /* Start serial keyboard if wanted */
++	{ extern void kebab_digit(unsigned int); kebab_digit(66); }
+ 
+ 	vm_page_init_local_q(machine_info.max_cpus);
  
 diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
 index 0bb45c5..1ab7232 100644
