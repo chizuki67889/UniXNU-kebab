@@ -1288,16 +1288,19 @@ index ec5af2b..464f374 100644
  #else
  #define FREEZE_ENABLED_DEFAULT false
 diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
-index 864c4d2..853d0a0 100644
+index 864c4d2..44ae01a 100644
 --- a/bsd/kern/kern_mib.c
 +++ b/bsd/kern/kern_mib.c
-@@ -1323,7 +1323,8 @@ sysctl_mib_init(void)
+@@ -1323,7 +1323,11 @@ sysctl_mib_init(void)
  
  	cluster_type_t min_perflevel_cluster_type = cpu_type_for_perflevel(__builtin_popcount(ml_get_cpu_types()) - 1);
  
 -	cacheconfig[0] = ml_wait_max_cpus();
 +	/* KEBAB: do not block on CPUs that never come online on this bring-up. */
-+	cacheconfig[0] = machine_info.max_cpus;
++	{
++		extern int real_ncpus;
++		cacheconfig[0] = real_ncpus;
++	}
  	cacheconfig[1] = ml_cpu_cache_sharing(1, min_perflevel_cluster_type, true);
  	cacheconfig[2] = ml_cpu_cache_sharing(2, min_perflevel_cluster_type, true);
  	cacheconfig[3] = 0;
@@ -1725,7 +1728,7 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..6a5630f 100644
+index 8fe43b6..9458033 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -341,11 +341,207 @@ arm_setup_pre_sign(void)
@@ -2080,7 +2083,7 @@ index 8fe43b6..6a5630f 100644
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -574,10 +805,25 @@ arm_init(
+@@ -574,10 +805,35 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
@@ -2097,6 +2100,16 @@ index 8fe43b6..6a5630f 100644
 +		PE_state.video.v_baseAddr |= 1;
 +		kebab_digit(23);
 +	}
++	/*
++	 * KEBAB: force the text console.  With PE_state.video.v_display set,
++	 * PE_create_console() selects kPEGraphicsMode, which sets gc_graphics_boot
++	 * and therefore graphics_now = TRUE; initialize_screen() then calls
++	 * gc_enable(FALSE) and vcputc_options() drops every character, so no
++	 * kprintf output ever reaches the panel (Apple draws the boot logo in that
++	 * mode, not text).  Clearing v_display makes it take kPETextMode and the
++	 * video console draws the kernel log as text.
++	 */
++	PE_state.video.v_display = 0;
  	PE_create_console();
 +	kebab_digit(15);
  
@@ -2106,7 +2119,7 @@ index 8fe43b6..6a5630f 100644
  
  #if __arm64__
  #if DEBUG
-@@ -586,8 +832,10 @@ arm_init(
+@@ -586,8 +842,10 @@ arm_init(
  #endif
  
  	cpu_machine_idle_init(TRUE);
@@ -2117,7 +2130,7 @@ index 8fe43b6..6a5630f 100644
  
  #if __arm64__
  	extern bool cpu_config_correct;
-@@ -596,6 +844,7 @@ arm_init(
+@@ -596,6 +854,7 @@ arm_init(
  	}
  
  	ml_map_cpu_pio();
@@ -2125,7 +2138,7 @@ index 8fe43b6..6a5630f 100644
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(true);
-@@ -604,14 +853,17 @@ arm_init(
+@@ -604,14 +863,17 @@ arm_init(
  #endif
  
  	cpu_timebase_init(TRUE);
@@ -2145,7 +2158,7 @@ index 8fe43b6..6a5630f 100644
  
  
  #if HIBERNATION
-@@ -640,6 +892,7 @@ arm_init(
+@@ -640,6 +902,7 @@ arm_init(
  
  	gDramBase = *dram_base;
  	gDramSize = *dram_size;
@@ -2153,7 +2166,7 @@ index 8fe43b6..6a5630f 100644
  
  	/*
  	 * Initialize the stack protector for all future calls
-@@ -653,6 +906,7 @@ arm_init(
+@@ -653,6 +916,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);

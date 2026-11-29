@@ -1523,3 +1523,21 @@ If the K appears but the kprintf text does not, the console ring buffer or
 `disableConsoleOutput` is at fault; if neither appears, `vcputc_options` is not
 reaching the frame buffer.  Knowing this makes the remaining panics readable
 instead of a blind digit chase.
+
+Update (11-29d): the missing kernel text is explained.  `vcputc_options()`
+only draws when `gc_initialized && gc_enabled`, and `initialize_screen()`
+computes
+
+    graphics_now = gc_graphics_boot && !gc_desire_text;
+    gc_enable(!graphics_now);
+
+`PE_create_console()` picks `kPEGraphicsMode` whenever
+`PE_state.video.v_display` is set, and that sets `gc_graphics_boot = TRUE`.  So
+`graphics_now` is TRUE, `gc_enable(FALSE)` runs, and every character is dropped
+- Apple draws the boot logo in that mode, not text.  The frame buffer still
+takes direct writes, which is why the digit markers always worked.
+
+Build 118 clears `PE_state.video.v_display` right before `PE_create_console()`,
+so the console takes `kPETextMode`, `gc_graphics_boot` stays FALSE and the video
+console draws the kernel log as text.  This should turn every future panic into
+a readable message instead of a frozen digit.
