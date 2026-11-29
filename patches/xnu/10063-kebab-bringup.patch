@@ -1540,6 +1540,27 @@ index 0000000..c788ec7
 +
 +options   NOS_ARM_ASM
 +options   NOS_ARM_PMAP
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+index d0149a6..80c126f 100644
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -2348,8 +2348,14 @@ IOPanicPlatform::start(IOService * provider)
+ 		platform_name = provider->getName();
+ 	}
+ 
+-	panic("Unable to find driver for this platform: \"%s\".",
++	/*
++	 * KEBAB: this port has no platform expert driver yet.  Panicking here ends
++	 * the boot before anything else can be measured, and the failure is an
++	 * infrastructure gap rather than a fault in the code that follows.  Report
++	 * it and let IOKit continue so the next blocker becomes visible.
++	 */
++	kprintf("KEBAB: no platform driver for \"%s\"; continuing without one\n",
+ 	    platform_name);
+ 
+-	return false;
++	return true;
+ }
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
 index 92142f7..1f810df 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
@@ -1728,10 +1749,10 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..9458033 100644
+index 8fe43b6..9401051 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -341,11 +341,207 @@ arm_setup_pre_sign(void)
+@@ -341,11 +341,298 @@ arm_setup_pre_sign(void)
   *		Function:		Runs on the boot CPU, once, on entry from iBoot.
   */
  
@@ -1797,6 +1818,97 @@ index 8fe43b6..9458033 100644
 +static const unsigned char kebab_seg[10] = {
 +	0x3f, 0x06, 0x5b, 0x4f, 0x66, 0x6d, 0x7d, 0x07, 0x7f, 0x6f
 +};
++
++/* ------------------------------------------------------------------ *
++ * KEBAB: big-text kernel log dump.
++ *
++ * The video console draws 8x16 glyphs straight into a 1080-wide panel, which
++ * is unreadable in a photo.  Everything that reaches the console is mirrored
++ * into a small ring here, and panic() dumps the tail of it at 3x with the XNU
++ * iso_font so the failure is readable.
++ * ------------------------------------------------------------------ */
++#define KEBAB_LOG_LINES 14
++#define KEBAB_LOG_COLS  45
++
++static char kebab_log_ring[KEBAB_LOG_LINES][KEBAB_LOG_COLS + 1];
++static int kebab_log_line;
++static int kebab_log_col;
++
++void kebab_log_dump(void);
++
++void
++kebab_log_putc(char c)
++{
++	if (c == '\r') {
++		return;
++	}
++	if (c == '\n') {
++		kebab_log_ring[kebab_log_line][kebab_log_col] = 0;
++		kebab_log_line = (kebab_log_line + 1) % KEBAB_LOG_LINES;
++		kebab_log_col = 0;
++		kebab_log_ring[kebab_log_line][0] = 0;
++		return;
++	}
++	if (kebab_log_col < KEBAB_LOG_COLS) {
++		kebab_log_ring[kebab_log_line][kebab_log_col++] = c;
++		kebab_log_ring[kebab_log_line][kebab_log_col] = 0;
++	}
++}
++
++static void
++kebab_bigtext_at(volatile unsigned int *fb, unsigned int x0, unsigned int y0,
++    char ch, unsigned int scale)
++{
++	extern unsigned char iso_font[];
++	unsigned char const *glyph = &iso_font[(unsigned char)ch * 16];
++
++	for (unsigned int row = 0; row < 16; row++) {
++		unsigned char bits = glyph[row];
++		for (unsigned int col = 0; col < 8; col++) {
++			if ((bits & (0x80u >> col)) == 0) {
++				continue;
++			}
++			for (unsigned int sy = 0; sy < scale; sy++) {
++				volatile unsigned int *dst = fb + (y0 + row * scale + sy) * 1080 + x0 + col * scale;
++				for (unsigned int sx = 0; sx < scale; sx++) {
++					dst[sx] = 0xFFFFFFFFu;
++				}
++			}
++		}
++	}
++}
++
++void
++kebab_log_dump(void)
++{
++	unsigned int const scale = 3;
++	unsigned int const line_height = 16 * scale + 6;
++	unsigned int const y_start = 560;
++	unsigned int const x_start = 40;
++	volatile unsigned int *fb;
++
++	if (kebab_fb_pa == 0) {
++		return;
++	}
++	fb = (volatile unsigned int *)kebab_fb_pa;
++
++	for (unsigned int y = y_start - 8; y < y_start + KEBAB_LOG_LINES * line_height + 8; y++) {
++		volatile unsigned int *row = fb + y * 1080 + x_start - 8;
++		for (unsigned int x = 0; x < KEBAB_LOG_COLS * 8 * scale + 16; x++) {
++			row[x] = 0;
++		}
++	}
++
++	for (int n = 0; n < KEBAB_LOG_LINES; n++) {
++		int idx = (kebab_log_line + 1 + n) % KEBAB_LOG_LINES;
++		char const *s = kebab_log_ring[idx];
++		unsigned int y = y_start + n * line_height;
++		for (unsigned int i = 0; i < KEBAB_LOG_COLS && s[i]; i++) {
++			kebab_bigtext_at(fb, x_start + i * 8 * scale, y, s[i], scale);
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
 +
 +static void
 +kebab_digit_at(volatile unsigned int *fb, unsigned int digit, unsigned int x0, unsigned int y0)
@@ -1939,7 +2051,7 @@ index 8fe43b6..9458033 100644
  	unsigned int    maxmem;
  	uint32_t        memsize;
  	uint64_t        xmaxmem;
-@@ -354,14 +550,17 @@ arm_init(
+@@ -354,14 +641,17 @@ arm_init(
  	unsigned int dt_entry_size = 0;
  
  	arm_setup_pre_sign();
@@ -1957,7 +2069,7 @@ index 8fe43b6..9458033 100644
  #if defined(HAS_APPLE_PAC)
  	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
  	BootCpuData.rop_key = ml_default_rop_pid();
-@@ -369,6 +568,7 @@ arm_init(
+@@ -369,6 +659,7 @@ arm_init(
  #endif /* defined(HAS_APPLE_PAC) */
  
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
@@ -1965,7 +2077,7 @@ index 8fe43b6..9458033 100644
  
  #if __arm64__
  	configure_timer_apple_regs();
-@@ -377,6 +577,7 @@ arm_init(
+@@ -377,6 +668,7 @@ arm_init(
  
  	configure_misc_apple_boot_args();
  	configure_misc_apple_regs(true);
@@ -1973,7 +2085,7 @@ index 8fe43b6..9458033 100644
  
  #if (DEVELOPMENT || DEBUG)
  	unsigned long const *platform_stall_ptr = NULL;
-@@ -392,6 +593,7 @@ arm_init(
+@@ -392,6 +684,7 @@ arm_init(
  	}
  
  	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_ARM_INIT);
@@ -1981,7 +2093,7 @@ index 8fe43b6..9458033 100644
  
  	chosen = NULL; // Force a re-lookup later on since VM addresses are not final at this point
  	dt_entry_size = 0;
-@@ -399,6 +601,10 @@ arm_init(
+@@ -399,6 +692,10 @@ arm_init(
  
  
  	{
@@ -1992,7 +2104,7 @@ index 8fe43b6..9458033 100644
  		/*
  		 * Select the advertised kernel page size.
  		 */
-@@ -417,8 +623,14 @@ arm_init(
+@@ -417,8 +714,14 @@ arm_init(
  			PAGE_SHIFT_CONST = ARM_PGSHIFT;
  		}
  
@@ -2007,7 +2119,7 @@ index 8fe43b6..9458033 100644
  #ifdef  APPLETYPHOON
  		if (PE_parse_boot_argn("cpus_defeatures", &cpus_defeatures, sizeof(cpus_defeatures))) {
  			if ((cpus_defeatures & 0xF) != 0) {
-@@ -430,6 +642,13 @@ arm_init(
+@@ -430,6 +733,13 @@ arm_init(
  #endif
  
  	ml_parse_cpu_topology();
@@ -2021,7 +2133,7 @@ index 8fe43b6..9458033 100644
  
  
  	master_cpu = ml_get_boot_cpu_number();
-@@ -450,6 +669,7 @@ arm_init(
+@@ -450,6 +760,7 @@ arm_init(
  	thread->machine.CpuDatap = &BootCpuData;
  	thread->machine.pcpu_data_base = (vm_offset_t)0;
  	machine_set_current_thread(thread);
@@ -2029,7 +2141,7 @@ index 8fe43b6..9458033 100644
  
  	/*
  	 * Preemption is enabled for this thread so that it can lock mutexes without
-@@ -459,11 +679,13 @@ arm_init(
+@@ -459,11 +770,13 @@ arm_init(
  	 */
  	thread->machine.preemption_count = 0;
  	cpu_bootstrap();
@@ -2043,7 +2155,7 @@ index 8fe43b6..9458033 100644
  
  	/*
  	 * Initialize the timer callout world
-@@ -471,8 +693,10 @@ arm_init(
+@@ -471,8 +784,10 @@ arm_init(
  	timer_call_init();
  
  	cpu_init();
@@ -2054,7 +2166,7 @@ index 8fe43b6..9458033 100644
  
  	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
  		xmaxmem = (uint64_t) maxmem * (1024 * 1024);
-@@ -520,6 +744,8 @@ arm_init(
+@@ -520,6 +835,8 @@ arm_init(
  #endif  /* __ARM_PAN_AVAILABLE__ */
  
  	arm_vm_init(xmaxmem, args);
@@ -2063,7 +2175,7 @@ index 8fe43b6..9458033 100644
  
  	if (debug_boot_arg) {
  		patch_low_glo();
-@@ -527,14 +753,19 @@ arm_init(
+@@ -527,14 +844,19 @@ arm_init(
  
  #if __arm64__ && WITH_CLASSIC_S2R
  	sleep_token_buffer_init();
@@ -2083,7 +2195,7 @@ index 8fe43b6..9458033 100644
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -574,10 +805,35 @@ arm_init(
+@@ -574,10 +896,36 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
@@ -2110,6 +2222,7 @@ index 8fe43b6..9458033 100644
 +	 * video console draws the kernel log as text.
 +	 */
 +	PE_state.video.v_display = 0;
++	PE_state.video.v_scale = 2;     /* kPEScaleFactor2x: readable on the panel */
  	PE_create_console();
 +	kebab_digit(15);
  
@@ -2119,7 +2232,7 @@ index 8fe43b6..9458033 100644
  
  #if __arm64__
  #if DEBUG
-@@ -586,8 +842,10 @@ arm_init(
+@@ -586,8 +934,10 @@ arm_init(
  #endif
  
  	cpu_machine_idle_init(TRUE);
@@ -2130,7 +2243,7 @@ index 8fe43b6..9458033 100644
  
  #if __arm64__
  	extern bool cpu_config_correct;
-@@ -596,6 +854,7 @@ arm_init(
+@@ -596,6 +946,7 @@ arm_init(
  	}
  
  	ml_map_cpu_pio();
@@ -2138,7 +2251,7 @@ index 8fe43b6..9458033 100644
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(true);
-@@ -604,14 +863,17 @@ arm_init(
+@@ -604,14 +955,17 @@ arm_init(
  #endif
  
  	cpu_timebase_init(TRUE);
@@ -2158,7 +2271,7 @@ index 8fe43b6..9458033 100644
  
  
  #if HIBERNATION
-@@ -640,6 +902,7 @@ arm_init(
+@@ -640,6 +994,7 @@ arm_init(
  
  	gDramBase = *dram_base;
  	gDramSize = *dram_size;
@@ -2166,7 +2279,7 @@ index 8fe43b6..9458033 100644
  
  	/*
  	 * Initialize the stack protector for all future calls
-@@ -653,6 +916,7 @@ arm_init(
+@@ -653,6 +1008,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);
@@ -3184,6 +3297,39 @@ index 528625b..0ee31c6 100644
  osfmk/arm64/bcopy.s standard
  osfmk/arm64/bzero.s standard
  osfmk/arm/caches.c		standard
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index e6d38d3..69742fc 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -620,9 +620,12 @@ console_write_unbuffered(char c)
+  *
+  * @param c The character to print.
+  */
++extern void kebab_log_putc(char c);
++
+ void
+ console_write_char(char c)
+ {
++	kebab_log_putc(c);
+ 	console_write(&c, 1);
+ }
+ 
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+index e9daeed..d867a5f 100644
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1368,6 +1368,11 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+ #pragma clang diagnostic pop
+ 		}
+ 		paniclog_append_noflush("\n");
++		/* KEBAB: redraw the tail of the log big, so the panel is readable */
++		{
++			extern void kebab_log_dump(void);
++			kebab_log_dump();
++		}
+ 	}
+ #if defined(__x86_64__)
+ 	else if (((debugger_current_op == DBOP_DEBUGGER) && debugger_is_panic)) {
 diff --git a/osfmk/kern/kalloc.c b/osfmk/kern/kalloc.c
 index dbddc01..ada897e 100644
 --- a/osfmk/kern/kalloc.c

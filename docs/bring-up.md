@@ -1541,3 +1541,46 @@ Build 118 clears `PE_state.video.v_display` right before `PE_create_console()`,
 so the console takes `kPETextMode`, `gc_graphics_boot` stays FALSE and the video
 console draws the kernel log as text.  This should turn every future panic into
 a readable message instead of a frozen digit.
+
+Update (11-29e, session end): the console is readable and the kernel reaches
+IOKit platform matching.
+
+What the panel showed (noBootLog121, a photo):
+
+    panic: Unable to find driver for this platform: "ARMSTD"
+    @IOPlatformExpert.cpp:2292
+    Debugger called
+
+so IOKit's matching ran to completion and fell through to `IOPanicPlatform` -
+no platform expert driver claims this machine.  The name "ARMSTD" appears in
+neither the kernel binary nor the ADT, so it is produced at run time; finding
+who produces it is the first task next time.
+
+Fixed along the way:
+
+* The video console never drew text because `PE_create_console()` selected
+  `kPEGraphicsMode` (v_display was set), which sets `gc_graphics_boot` and makes
+  `initialize_screen()` call `gc_enable(FALSE)`.  Clearing
+  `PE_state.video.v_display` before the call switches it to `kPETextMode` and
+  the kernel log appears on the panel (build 118).  `v_scale` only scales the
+  Apple-logo progress art, never the font, so 2x did nothing for text.
+* `kebab_log_dump()` mirrors console output into a 14x45 ring and repaints it
+  with the XNU `iso_font` at 3x on a black panel; it runs from `panic()` and is
+  what made the message above readable (build 121).  Note: the big text draws
+  mirrored, so the glyph bit order in `kebab_bigtext_at()` still needs to be
+  flipped.
+* Calling that dump from every `kebab_digit()` (build 123) covered the small
+  console text without drawing anything useful, so it was reverted.
+* `sysctl_mib_init()` used `ml_wait_max_cpus()`, which never returns while only
+  the boot CPU is online; it now uses `real_ncpus` (build 118), and the boot
+  moved from mark 102 to 103.
+* `IOPanicPlatform::start()` now reports the missing driver and returns true
+  instead of panicking (build 122), so the next blocker becomes visible.
+
+Next session:
+
+1. Find where the platform nub name comes from (run-time, not in the binaries).
+2. Decide the platform expert strategy: a minimal in-tree `IOPlatformExpert`
+   subclass for this board, or making the ADT match Apple's AppleARMPlatform.
+3. The big-text dump should be triggered deliberately (a marker call or a panic)
+   and its glyph order fixed, so it stops covering the small console text.
