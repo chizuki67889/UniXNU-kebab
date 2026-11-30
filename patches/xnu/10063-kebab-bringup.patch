@@ -1784,10 +1784,10 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..2d44401 100644
+index 8fe43b6..7d010c3 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -341,11 +341,316 @@ arm_setup_pre_sign(void)
+@@ -341,11 +341,324 @@ arm_setup_pre_sign(void)
   *		Function:		Runs on the boot CPU, once, on entry from iBoot.
   */
  
@@ -1871,6 +1871,14 @@ index 8fe43b6..2d44401 100644
 +static int kebab_log_col;
 +
 +void kebab_log_dump(void);
++
++void kebab_log_puts(const char *s)
++{
++	while (s && *s) {
++		kebab_log_putc(*s++);
++	}
++}
++
 +
 +void
 +kebab_log_putc(char c)
@@ -2104,7 +2112,7 @@ index 8fe43b6..2d44401 100644
  	unsigned int    maxmem;
  	uint32_t        memsize;
  	uint64_t        xmaxmem;
-@@ -354,14 +659,17 @@ arm_init(
+@@ -354,14 +667,17 @@ arm_init(
  	unsigned int dt_entry_size = 0;
  
  	arm_setup_pre_sign();
@@ -2122,7 +2130,7 @@ index 8fe43b6..2d44401 100644
  #if defined(HAS_APPLE_PAC)
  	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
  	BootCpuData.rop_key = ml_default_rop_pid();
-@@ -369,6 +677,7 @@ arm_init(
+@@ -369,6 +685,7 @@ arm_init(
  #endif /* defined(HAS_APPLE_PAC) */
  
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
@@ -2130,7 +2138,7 @@ index 8fe43b6..2d44401 100644
  
  #if __arm64__
  	configure_timer_apple_regs();
-@@ -377,6 +686,7 @@ arm_init(
+@@ -377,6 +694,7 @@ arm_init(
  
  	configure_misc_apple_boot_args();
  	configure_misc_apple_regs(true);
@@ -2138,7 +2146,7 @@ index 8fe43b6..2d44401 100644
  
  #if (DEVELOPMENT || DEBUG)
  	unsigned long const *platform_stall_ptr = NULL;
-@@ -392,6 +702,7 @@ arm_init(
+@@ -392,6 +710,7 @@ arm_init(
  	}
  
  	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_ARM_INIT);
@@ -2146,7 +2154,7 @@ index 8fe43b6..2d44401 100644
  
  	chosen = NULL; // Force a re-lookup later on since VM addresses are not final at this point
  	dt_entry_size = 0;
-@@ -399,6 +710,10 @@ arm_init(
+@@ -399,6 +718,10 @@ arm_init(
  
  
  	{
@@ -2157,7 +2165,7 @@ index 8fe43b6..2d44401 100644
  		/*
  		 * Select the advertised kernel page size.
  		 */
-@@ -417,8 +732,14 @@ arm_init(
+@@ -417,8 +740,14 @@ arm_init(
  			PAGE_SHIFT_CONST = ARM_PGSHIFT;
  		}
  
@@ -2172,7 +2180,7 @@ index 8fe43b6..2d44401 100644
  #ifdef  APPLETYPHOON
  		if (PE_parse_boot_argn("cpus_defeatures", &cpus_defeatures, sizeof(cpus_defeatures))) {
  			if ((cpus_defeatures & 0xF) != 0) {
-@@ -430,6 +751,13 @@ arm_init(
+@@ -430,6 +759,13 @@ arm_init(
  #endif
  
  	ml_parse_cpu_topology();
@@ -2186,7 +2194,7 @@ index 8fe43b6..2d44401 100644
  
  
  	master_cpu = ml_get_boot_cpu_number();
-@@ -450,6 +778,7 @@ arm_init(
+@@ -450,6 +786,7 @@ arm_init(
  	thread->machine.CpuDatap = &BootCpuData;
  	thread->machine.pcpu_data_base = (vm_offset_t)0;
  	machine_set_current_thread(thread);
@@ -2194,7 +2202,7 @@ index 8fe43b6..2d44401 100644
  
  	/*
  	 * Preemption is enabled for this thread so that it can lock mutexes without
-@@ -459,11 +788,13 @@ arm_init(
+@@ -459,11 +796,13 @@ arm_init(
  	 */
  	thread->machine.preemption_count = 0;
  	cpu_bootstrap();
@@ -2208,7 +2216,7 @@ index 8fe43b6..2d44401 100644
  
  	/*
  	 * Initialize the timer callout world
-@@ -471,8 +802,10 @@ arm_init(
+@@ -471,8 +810,10 @@ arm_init(
  	timer_call_init();
  
  	cpu_init();
@@ -2219,7 +2227,7 @@ index 8fe43b6..2d44401 100644
  
  	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
  		xmaxmem = (uint64_t) maxmem * (1024 * 1024);
-@@ -520,6 +853,8 @@ arm_init(
+@@ -520,6 +861,8 @@ arm_init(
  #endif  /* __ARM_PAN_AVAILABLE__ */
  
  	arm_vm_init(xmaxmem, args);
@@ -2228,7 +2236,7 @@ index 8fe43b6..2d44401 100644
  
  	if (debug_boot_arg) {
  		patch_low_glo();
-@@ -527,14 +862,19 @@ arm_init(
+@@ -527,14 +870,19 @@ arm_init(
  
  #if __arm64__ && WITH_CLASSIC_S2R
  	sleep_token_buffer_init();
@@ -2248,7 +2256,7 @@ index 8fe43b6..2d44401 100644
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -574,10 +914,36 @@ arm_init(
+@@ -574,10 +922,36 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
@@ -2285,7 +2293,7 @@ index 8fe43b6..2d44401 100644
  
  #if __arm64__
  #if DEBUG
-@@ -586,8 +952,10 @@ arm_init(
+@@ -586,8 +960,10 @@ arm_init(
  #endif
  
  	cpu_machine_idle_init(TRUE);
@@ -2296,7 +2304,7 @@ index 8fe43b6..2d44401 100644
  
  #if __arm64__
  	extern bool cpu_config_correct;
-@@ -596,6 +964,7 @@ arm_init(
+@@ -596,6 +972,7 @@ arm_init(
  	}
  
  	ml_map_cpu_pio();
@@ -2304,7 +2312,7 @@ index 8fe43b6..2d44401 100644
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(true);
-@@ -604,14 +973,17 @@ arm_init(
+@@ -604,14 +981,17 @@ arm_init(
  #endif
  
  	cpu_timebase_init(TRUE);
@@ -2324,7 +2332,7 @@ index 8fe43b6..2d44401 100644
  
  
  #if HIBERNATION
-@@ -640,6 +1012,7 @@ arm_init(
+@@ -640,6 +1020,7 @@ arm_init(
  
  	gDramBase = *dram_base;
  	gDramSize = *dram_size;
@@ -2332,7 +2340,7 @@ index 8fe43b6..2d44401 100644
  
  	/*
  	 * Initialize the stack protector for all future calls
-@@ -653,6 +1026,7 @@ arm_init(
+@@ -653,6 +1034,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);
@@ -3516,6 +3524,24 @@ index dbddc01..ada897e 100644
  		}
  	} else {
  		/*
+diff --git a/osfmk/kern/printf.c b/osfmk/kern/printf.c
+index aeac9d3..d5661e2 100644
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -885,6 +885,13 @@ vprintf_internal(const char *fmt, va_list ap_in, void *caller)
+ 
+ 		console_printbuf_state_init(&info_data, TRUE, TRUE);
+ 		__doprnt(fmt, ap, console_printbuf_putc, &info_data, 16, TRUE);
++		{
++			/* KEBAB: keep the printf text for the on-panel log dump */
++			extern void kebab_log_puts(const char *s);
++			extern void kebab_log_putc(char c);
++			kebab_log_puts(info_data.str);
++			kebab_log_putc('\n');
++		}
+ 		console_printbuf_clear(&info_data);
+ 
+ 		va_end(ap);
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 index 0a9f261..1d40784 100644
 --- a/osfmk/kern/startup.c

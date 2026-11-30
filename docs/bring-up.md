@@ -1617,3 +1617,26 @@ output path - the visible small text is produced by something else.
 Also fixed today: the glyph order in `kebab_bigtext_at()` (iso_font is LSB-first,
 which is why the 121 dump read mirrored), and the console height experiment
 (v_height = 1200) was reverted because it broke the display.
+
+Update (11-30b, stopped mid-build): the printf capture is wired but not yet
+built.  `vprintf_internal()` in `osfmk/kern/printf.c` now mirrors the formatted
+line into the kebab log ring:
+
+    __doprnt(fmt, ap, console_printbuf_putc, &info_data, 16, TRUE);
+    kebab_log_puts(info_data.str);
+    kebab_log_putc('\n');
+
+That is the path that actually produces the text visible on the panel, which is
+why hooking `console_write_char`, `console_write_unbuffered` and
+`vcputc_options` all left the ring empty (`LOGEMPTY`).  The build was stopped on
+request before it finished, so the next session should build and flash it
+(nothing else changed since `noBootLog128`).
+
+Context from https://unixnu.com/porting/log-capture: the documented evidence
+paths are firmware Advanced Logger + QR export before handoff, then UART or
+framebuffer capture for XNU, then a persistent log region in storage with a
+Linux or recovery reader.  kebab has no UART, so framebuffer capture is the
+only handoff channel; the persistent reader would reuse `bsd/dev/kebab_ufs.c`
+once the root device works.  The device repo already carries an older binary
+framebuffer logger (`scripts/kebab-fb-log.c`, hooks `printf`/`vprintf`); its
+approach is what the source-level capture above adopts.
