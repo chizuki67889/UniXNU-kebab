@@ -1584,3 +1584,36 @@ Next session:
    subclass for this board, or making the ADT match Apple's AppleARMPlatform.
 3. The big-text dump should be triggered deliberately (a marker call or a panic)
    and its glyph order fixed, so it stops covering the small console text.
+
+Update (11-30): BSD autoconfiguration starts.
+
+`noBootLog128` shows **108**, so `bsd_autoconf()` is entered (107), `kminit()`
+returns (108) and the boot stops in the `pseudo_inits` loop that follows, before
+`IOKitBSDInit()`:
+
+    bsd_autoconf()  -> 107 entered
+    kminit()        -> 108 returned
+    pseudo_inits[]  -> 109 never reached
+    IOKitBSDInit()  -> 110/111
+    setconf/IOFindBSDRoot -> 112/113
+
+The platform-expert gap is *not* blocking any more: build 122 turned
+`IOPanicPlatform::start()` from a panic into a report plus `return true`, and the
+boot now runs well past IOKit matching.
+
+The big-text log is still empty (`LOGEMPTY`) even though
+`kebab_log_putc()` is compiled into `video_console.o` and is called from
+`vcputc_options()`:
+
+    strings .../osfmk/DEVELOPMENT/video_console.o | grep kebab
+    kebab_log_putc
+
+so the characters that reach the panel do not come through any of
+`console_write_char()`, `console_write_unbuffered()` or `vcputc_options()`.
+Next time: instrument `kebab_log_putc()` itself (write a counter into the frame
+buffer directly) to prove whether it is ever entered, and if not, find the real
+output path - the visible small text is produced by something else.
+
+Also fixed today: the glyph order in `kebab_bigtext_at()` (iso_font is LSB-first,
+which is why the 121 dump read mirrored), and the console height experiment
+(v_height = 1200) was reverted because it broke the display.
