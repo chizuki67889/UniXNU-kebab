@@ -960,7 +960,7 @@ index 0000000..33d1176
 +}
 +#endif /* __arm64__ */
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index bb558ee..5f16637 100644
+index bb558ee..f94e0aa 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -203,6 +203,35 @@
@@ -1261,7 +1261,7 @@ index bb558ee..5f16637 100644
  #if CONFIG_NETBOOT
  		netboot = (mountroot == netboot_mountroot);
  #endif
-@@ -1103,8 +1178,10 @@ bsdinit_task(void)
+@@ -1103,21 +1178,49 @@ bsdinit_task(void)
  kern_return_t
  bsd_autoconf(void)
  {
@@ -1272,8 +1272,35 @@ index bb558ee..5f16637 100644
  
  	/*
  	 * Early startup for bsd pseudodevices.
-@@ -1116,8 +1193,12 @@ bsd_autoconf(void)
- 			(*pi->ps_func)(pi->ps_count);
+ 	 */
+ 	{
+ 		struct pseudo_init *pi;
++		int kebab_pseudo_index = 0;
+ 
+ 		for (pi = pseudo_inits; pi->ps_func; pi++) {
+-			(*pi->ps_func)(pi->ps_count);
++			/*
++			 * KEBAB: name each pseudo device in the log (and in the digit) so a
++			 * stall inside one of them is identifiable from a photograph.
++			 */
++			printf("KEBAB pseudo[%d] count=%d enter\n", kebab_pseudo_index, pi->ps_count);
++			{
++				extern void kebab_digit(unsigned int);
++				kebab_digit(120 + kebab_pseudo_index);
++			}
++			/*
++			 * KEBAB: the DTrace family (dtrace_init, sdt_init, fbt_init,
++			 * profile_init) hangs on this bring-up; it is optional, so skip it
++			 * until the rest of bsd_init runs.
++			 */
++			if (kebab_pseudo_index != 6 && kebab_pseudo_index != 10 &&
++			    kebab_pseudo_index != 12 && kebab_pseudo_index != 13) {
++				(*pi->ps_func)(pi->ps_count);
++			} else {
++				printf("KEBAB pseudo[%d] skipped\n", kebab_pseudo_index);
++			}
++			printf("KEBAB pseudo[%d] count=%d done\n", kebab_pseudo_index, pi->ps_count);
++			kebab_pseudo_index++;
  		}
  	}
 +	{ extern void kebab_digit(unsigned int); kebab_digit(109); }
@@ -1286,7 +1313,7 @@ index bb558ee..5f16637 100644
  }
  
  
-@@ -1129,7 +1210,9 @@ setconf(void)
+@@ -1129,7 +1232,9 @@ setconf(void)
  	u_int32_t       flags;
  	kern_return_t   err;
  
@@ -1784,10 +1811,10 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..7d010c3 100644
+index 8fe43b6..b45ce7a 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -341,11 +341,324 @@ arm_setup_pre_sign(void)
+@@ -341,11 +341,342 @@ arm_setup_pre_sign(void)
   *		Function:		Runs on the boot CPU, once, on entry from iBoot.
   */
  
@@ -1872,6 +1899,8 @@ index 8fe43b6..7d010c3 100644
 +
 +void kebab_log_dump(void);
 +
++void kebab_log_putc(char c);
++
 +void kebab_log_puts(const char *s)
 +{
 +	while (s && *s) {
@@ -1883,6 +1912,22 @@ index 8fe43b6..7d010c3 100644
 +void
 +kebab_log_putc(char c)
 +{
++	if (kebab_log_seen == 0 && kebab_fb_pa != 0) {
++		/*
++		 * KEBAB probe: one 40x40 white block in the top-left corner the first
++		 * time any character reaches this function.  If it is missing on the
++		 * panel, nothing on the console path calls in here at all.
++		 */
++		volatile unsigned int *fb = (volatile unsigned int *)kebab_fb_pa;
++		for (unsigned int y = 20; y < 60; y++) {
++			volatile unsigned int *row = fb + y * 1080 + 20;
++			for (unsigned int x = 0; x < 40; x++) {
++				row[x] = 0xFFFFFFFFu;
++			}
++		}
++	}
++	kebab_log_seen++;
++
 +	if (c == '\r') {
 +		return;
 +	}
@@ -2112,7 +2157,7 @@ index 8fe43b6..7d010c3 100644
  	unsigned int    maxmem;
  	uint32_t        memsize;
  	uint64_t        xmaxmem;
-@@ -354,14 +667,17 @@ arm_init(
+@@ -354,14 +685,17 @@ arm_init(
  	unsigned int dt_entry_size = 0;
  
  	arm_setup_pre_sign();
@@ -2130,7 +2175,7 @@ index 8fe43b6..7d010c3 100644
  #if defined(HAS_APPLE_PAC)
  	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
  	BootCpuData.rop_key = ml_default_rop_pid();
-@@ -369,6 +685,7 @@ arm_init(
+@@ -369,6 +703,7 @@ arm_init(
  #endif /* defined(HAS_APPLE_PAC) */
  
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
@@ -2138,7 +2183,7 @@ index 8fe43b6..7d010c3 100644
  
  #if __arm64__
  	configure_timer_apple_regs();
-@@ -377,6 +694,7 @@ arm_init(
+@@ -377,6 +712,7 @@ arm_init(
  
  	configure_misc_apple_boot_args();
  	configure_misc_apple_regs(true);
@@ -2146,7 +2191,7 @@ index 8fe43b6..7d010c3 100644
  
  #if (DEVELOPMENT || DEBUG)
  	unsigned long const *platform_stall_ptr = NULL;
-@@ -392,6 +710,7 @@ arm_init(
+@@ -392,6 +728,7 @@ arm_init(
  	}
  
  	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_ARM_INIT);
@@ -2154,7 +2199,7 @@ index 8fe43b6..7d010c3 100644
  
  	chosen = NULL; // Force a re-lookup later on since VM addresses are not final at this point
  	dt_entry_size = 0;
-@@ -399,6 +718,10 @@ arm_init(
+@@ -399,6 +736,10 @@ arm_init(
  
  
  	{
@@ -2165,7 +2210,7 @@ index 8fe43b6..7d010c3 100644
  		/*
  		 * Select the advertised kernel page size.
  		 */
-@@ -417,8 +740,14 @@ arm_init(
+@@ -417,8 +758,14 @@ arm_init(
  			PAGE_SHIFT_CONST = ARM_PGSHIFT;
  		}
  
@@ -2180,7 +2225,7 @@ index 8fe43b6..7d010c3 100644
  #ifdef  APPLETYPHOON
  		if (PE_parse_boot_argn("cpus_defeatures", &cpus_defeatures, sizeof(cpus_defeatures))) {
  			if ((cpus_defeatures & 0xF) != 0) {
-@@ -430,6 +759,13 @@ arm_init(
+@@ -430,6 +777,13 @@ arm_init(
  #endif
  
  	ml_parse_cpu_topology();
@@ -2194,7 +2239,7 @@ index 8fe43b6..7d010c3 100644
  
  
  	master_cpu = ml_get_boot_cpu_number();
-@@ -450,6 +786,7 @@ arm_init(
+@@ -450,6 +804,7 @@ arm_init(
  	thread->machine.CpuDatap = &BootCpuData;
  	thread->machine.pcpu_data_base = (vm_offset_t)0;
  	machine_set_current_thread(thread);
@@ -2202,7 +2247,7 @@ index 8fe43b6..7d010c3 100644
  
  	/*
  	 * Preemption is enabled for this thread so that it can lock mutexes without
-@@ -459,11 +796,13 @@ arm_init(
+@@ -459,11 +814,13 @@ arm_init(
  	 */
  	thread->machine.preemption_count = 0;
  	cpu_bootstrap();
@@ -2216,7 +2261,7 @@ index 8fe43b6..7d010c3 100644
  
  	/*
  	 * Initialize the timer callout world
-@@ -471,8 +810,10 @@ arm_init(
+@@ -471,8 +828,10 @@ arm_init(
  	timer_call_init();
  
  	cpu_init();
@@ -2227,7 +2272,7 @@ index 8fe43b6..7d010c3 100644
  
  	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
  		xmaxmem = (uint64_t) maxmem * (1024 * 1024);
-@@ -520,6 +861,8 @@ arm_init(
+@@ -520,6 +879,8 @@ arm_init(
  #endif  /* __ARM_PAN_AVAILABLE__ */
  
  	arm_vm_init(xmaxmem, args);
@@ -2236,7 +2281,7 @@ index 8fe43b6..7d010c3 100644
  
  	if (debug_boot_arg) {
  		patch_low_glo();
-@@ -527,14 +870,19 @@ arm_init(
+@@ -527,14 +888,19 @@ arm_init(
  
  #if __arm64__ && WITH_CLASSIC_S2R
  	sleep_token_buffer_init();
@@ -2256,7 +2301,7 @@ index 8fe43b6..7d010c3 100644
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -574,10 +922,36 @@ arm_init(
+@@ -574,10 +940,36 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
@@ -2293,7 +2338,7 @@ index 8fe43b6..7d010c3 100644
  
  #if __arm64__
  #if DEBUG
-@@ -586,8 +960,10 @@ arm_init(
+@@ -586,8 +978,10 @@ arm_init(
  #endif
  
  	cpu_machine_idle_init(TRUE);
@@ -2304,7 +2349,7 @@ index 8fe43b6..7d010c3 100644
  
  #if __arm64__
  	extern bool cpu_config_correct;
-@@ -596,6 +972,7 @@ arm_init(
+@@ -596,6 +990,7 @@ arm_init(
  	}
  
  	ml_map_cpu_pio();
@@ -2312,7 +2357,7 @@ index 8fe43b6..7d010c3 100644
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(true);
-@@ -604,14 +981,17 @@ arm_init(
+@@ -604,14 +999,17 @@ arm_init(
  #endif
  
  	cpu_timebase_init(TRUE);
@@ -2332,7 +2377,7 @@ index 8fe43b6..7d010c3 100644
  
  
  #if HIBERNATION
-@@ -640,6 +1020,7 @@ arm_init(
+@@ -640,6 +1038,7 @@ arm_init(
  
  	gDramBase = *dram_base;
  	gDramSize = *dram_size;
@@ -2340,7 +2385,7 @@ index 8fe43b6..7d010c3 100644
  
  	/*
  	 * Initialize the stack protector for all future calls
-@@ -653,6 +1034,7 @@ arm_init(
+@@ -653,6 +1052,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);

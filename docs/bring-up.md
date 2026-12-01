@@ -1640,3 +1640,36 @@ only handoff channel; the persistent reader would reuse `bsd/dev/kebab_ufs.c`
 once the root device works.  The device repo already carries an older binary
 framebuffer logger (`scripts/kebab-fb-log.c`, hooks `printf`/`vprintf`); its
 approach is what the source-level capture above adopts.
+
+Update (12-01): the on-panel log works and bsd_init moves again.
+
+The log pipeline was fine - the `LOGEMPTY` marker was a false alarm because
+`kebab_log_seen++` never made it into `kebab_log_putc()` (the edit's pattern did
+not match the `'\r'` line).  With the counter fixed (`noBootLog130`) the
+bottom-eight-line dump shows real text, and the photograph of `noBootLog131`
+reads:
+
+    using 15418 buffer headers and 9757 cluster IO buffer headers
+    IOService: not registry member at registerService
+    OSKext::register_subsystem_strings: ...
+    mbinit: done [64 MB total pool size, (64/0)]
+
+Captured through: `vprintf_internal()` mirrors the formatted line into the
+ring, and a first-call probe confirms characters arrive.  So the console chain
+that matters is `printf -> vprintf_internal` (the earlier hooks on
+`console_write_char`, `console_write_unbuffered` and `vcputc_options` were on
+paths this boot does not use).
+
+Progress with the pseudo-device table (marks 120..133, order from the generated
+`ioconf.c`):
+
+    0 pty_init        5 random_init     10 sdt_init    (skipped)
+    1 ptmx_init       6 dtrace_init   (skipped)  11 systrace_init
+    2 mdevinit        7 helper_init     12 fbt_init   (skipped)
+    3 bpf_init        8 lockstat_init   13 profile_init (skipped)
+    4 fsevents_init   9 lockprof_init
+
+`noBootLog131` stopped at **126** = `dtrace_init`.  The DTrace family
+(`dtrace_init`, `sdt_init`, `fbt_init`, `profile_init`) is skipped now
+(`noBootLog132`) and the boot advances to **127 = `helper_init`**, where it
+stops.  `helper_init` is the next target.
