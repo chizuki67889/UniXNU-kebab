@@ -1673,3 +1673,32 @@ Progress with the pseudo-device table (marks 120..133, order from the generated
 (`dtrace_init`, `sdt_init`, `fbt_init`, `profile_init`) is skipped now
 (`noBootLog132`) and the boot advances to **127 = `helper_init`**, where it
 stops.  `helper_init` is the next target.
+
+Update (12-02): the pseudo-device loop completes and the DTrace fault is named.
+
+`noBootLog133`/`134` photos read:
+
+    KEBAB: pseudo[13] count=1 done
+    KEBAB: IOKitBSDInit enter
+    IOService: not registry member at registerService()
+    KEBAB: IOKitBSDInit returned 0
+    panic(cpu 0 caller 0xfffffff0073d320): Kernel data abort
+          at pc 0xfffffff00745300c, lr 0xfffffff007453140
+
+so `bsd_autoconf()` completes (marks 107..111), `IOKitBSDInit()` returns 0, and
+the fault is the *next* call in `bsd_init`: `dtrace_postinit()`.  The PC/LR fall
+inside `_dtrace_vcanload()` and `_dtrace_speculation_discard()` with `far: 0`,
+i.e. a NULL dereference in the DTrace interpreter - expected, because
+`dtrace_init()` itself is skipped (it hangs) and so the interpreter state it
+needs was never created.
+
+Build 135 skips `dtrace_postinit()` as well.  Its result is not yet known: the
+panel showed no marker digit at the bottom, so the next session should look at
+the screen again (the log dump may hold a new panic, or the console may not be
+reaching the marker path).
+
+Status of the DTrace family in this port: `dtrace_init`, `helper_init`,
+`lockstat_init`, `lockprof_init`, `sdt_init`, `systrace_init`, `fbt_init`,
+`profile_init` (pseudo indices 6..13) and now `dtrace_postinit()` are all
+skipped.  Re-enabling them needs a working DTrace core, which in turn needs the
+timer/interrupt plumbing that is still missing.

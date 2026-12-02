@@ -960,7 +960,7 @@ index 0000000..33d1176
 +}
 +#endif /* __arm64__ */
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index bb558ee..f94e0aa 100644
+index bb558ee..ce47858 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -203,6 +203,35 @@
@@ -1229,7 +1229,7 @@ index bb558ee..f94e0aa 100644
  
  	/* Fixup memorystatus fields of the kernel process (only for logging purposes) */
  	kernproc->p_memstat_state |= P_MEMSTAT_INTERNAL;
-@@ -798,12 +868,15 @@ bsd_init(void)
+@@ -798,12 +868,20 @@ bsd_init(void)
  
  	bsd_init_kprintf("calling sysctl_mib_init\n");
  	sysctl_mib_init();
@@ -1240,12 +1240,18 @@ index bb558ee..f94e0aa 100644
 +	{ extern void kebab_digit(unsigned int); kebab_digit(104); }
  
  #if CONFIG_DTRACE
- 	dtrace_postinit();
+-	dtrace_postinit();
++	/*
++	 * KEBAB: dtrace_postinit() runs the DTrace interpreter, and dtrace_init()
++	 * itself is skipped on this bring-up, so the state it expects is missing and
++	 * the interpreter data-aborts.  Skip it with the rest of the DTrace family.
++	 */
++	/* dtrace_postinit(); */
 +	{ extern void kebab_digit(unsigned int); kebab_digit(105); }
  #endif
  
  	/*
-@@ -830,6 +903,7 @@ bsd_init(void)
+@@ -830,6 +908,7 @@ bsd_init(void)
  	/* Register the built-in dlil ethernet interface family */
  	bsd_init_kprintf("calling ether_family_init\n");
  	ether_family_init();
@@ -1253,7 +1259,7 @@ index bb558ee..f94e0aa 100644
  #endif /* ETHER */
  
  #if NETWORKING
-@@ -883,6 +957,7 @@ bsd_init(void)
+@@ -883,6 +962,7 @@ bsd_init(void)
  
  		bsd_init_kprintf("calling setconf\n");
  		setconf();
@@ -1261,7 +1267,7 @@ index bb558ee..f94e0aa 100644
  #if CONFIG_NETBOOT
  		netboot = (mountroot == netboot_mountroot);
  #endif
-@@ -1103,21 +1178,49 @@ bsdinit_task(void)
+@@ -1103,21 +1183,55 @@ bsdinit_task(void)
  kern_return_t
  bsd_autoconf(void)
  {
@@ -1293,27 +1299,34 @@ index bb558ee..f94e0aa 100644
 +			 * profile_init) hangs on this bring-up; it is optional, so skip it
 +			 * until the rest of bsd_init runs.
 +			 */
-+			if (kebab_pseudo_index != 6 && kebab_pseudo_index != 10 &&
-+			    kebab_pseudo_index != 12 && kebab_pseudo_index != 13) {
++			if (kebab_pseudo_index < 6) {
 +				(*pi->ps_func)(pi->ps_count);
 +			} else {
++				/*
++				 * KEBAB: everything from dtrace_init onwards belongs to the
++				 * DTrace family and depends on the DTrace core; helper_init even
++				 * panics without dtrace_init.  Skip the group for now.
++				 */
 +				printf("KEBAB pseudo[%d] skipped\n", kebab_pseudo_index);
 +			}
 +			printf("KEBAB pseudo[%d] count=%d done\n", kebab_pseudo_index, pi->ps_count);
 +			kebab_pseudo_index++;
  		}
  	}
-+	{ extern void kebab_digit(unsigned int); kebab_digit(109); }
- 
+-
 -	return IOKitBSDInit();
++	{ extern void kebab_digit(unsigned int); kebab_digit(109); }
++
 +	{ extern void kebab_digit(unsigned int); kebab_digit(110); }
++	printf("KEBAB: IOKitBSDInit enter\n");
 +	kern_return_t kebab_ret = IOKitBSDInit();
++	printf("KEBAB: IOKitBSDInit returned %d\n", (int)kebab_ret);
 +	{ extern void kebab_digit(unsigned int); kebab_digit(111); }
 +	return kebab_ret;
  }
  
  
-@@ -1129,7 +1232,9 @@ setconf(void)
+@@ -1129,7 +1243,9 @@ setconf(void)
  	u_int32_t       flags;
  	kern_return_t   err;
  
@@ -1811,7 +1824,7 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..b45ce7a 100644
+index 8fe43b6..751ab29 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -341,11 +341,342 @@ arm_setup_pre_sign(void)
@@ -1889,7 +1902,7 @@ index 8fe43b6..b45ce7a 100644
 + * into a small ring here, and panic() dumps the tail of it at 3x with the XNU
 + * iso_font so the failure is readable.
 + * ------------------------------------------------------------------ */
-+#define KEBAB_LOG_LINES 8
++#define KEBAB_LOG_LINES 14
 +#define KEBAB_LOG_COLS  45
 +
 +static char kebab_log_ring[KEBAB_LOG_LINES][KEBAB_LOG_COLS + 1];
@@ -1973,7 +1986,7 @@ index 8fe43b6..b45ce7a 100644
 +{
 +	unsigned int const scale = 3;
 +	unsigned int const line_height = 16 * scale + 6;
-+	unsigned int const y_start = 1800;
++	unsigned int const y_start = 1350;
 +	unsigned int const x_start = 40;
 +	volatile unsigned int *fb;
 +
