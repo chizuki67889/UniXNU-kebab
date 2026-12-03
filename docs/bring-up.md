@@ -1737,3 +1737,27 @@ To answer it without guessing, build 139 prints one line per statement after
 
 The last line before the abort names the statement.  A photograph of
 `noBootLog139` is pending.
+
+Update (12-03b, from the `noBootLog139` photograph): the abort sits between two
+traces.  The panel reads
+
+    KEBAB: IOKitBSDInit returned 0
+    KEBAB: bsd_autoconf returned
+    KEBAB: mark105 (post dtrace_postinit)
+    panic(cpu 0 caller 0xfffffff0073d320): Kernel data abort at pc ...
+
+`mark106` never prints, and the only code executed between those two traces is
+
+    { kebab_digit(106); }
+
+because `bsd_init_kprintf()` is an empty macro at `DEBUG_BSDINIT 0` and
+`ether_family_init()` is commented out.  So the next experiment is to replace
+every marker in that tail with a printf-only trace (no frame buffer write):
+`kebab_digit()` itself is then the suspect, most likely because writing
+0x9C000000 directly is no longer valid by this point in the boot (the identity
+mapping established by the bootstrap tables may no longer cover the panel).
+
+This also explains why the faulting PC kept looking like `_dtrace_vcanload`:
+the data abort is reported for a store, and the recorded PC/LR did not match the
+marker code we expected, so the address attribution needs to be revisited once
+the digits are out of the way.
