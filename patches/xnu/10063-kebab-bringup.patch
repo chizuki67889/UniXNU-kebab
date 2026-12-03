@@ -960,7 +960,7 @@ index 0000000..33d1176
 +}
 +#endif /* __arm64__ */
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index bb558ee..ce47858 100644
+index bb558ee..c1c15be 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -203,6 +203,35 @@
@@ -1229,7 +1229,7 @@ index bb558ee..ce47858 100644
  
  	/* Fixup memorystatus fields of the kernel process (only for logging purposes) */
  	kernproc->p_memstat_state |= P_MEMSTAT_INTERNAL;
-@@ -798,12 +868,20 @@ bsd_init(void)
+@@ -798,12 +868,22 @@ bsd_init(void)
  
  	bsd_init_kprintf("calling sysctl_mib_init\n");
  	sysctl_mib_init();
@@ -1238,6 +1238,7 @@ index bb558ee..ce47858 100644
  	bsd_init_kprintf("calling bsd_autoconf\n");
  	bsd_autoconf();
 +	{ extern void kebab_digit(unsigned int); kebab_digit(104); }
++	printf("KEBAB: bsd_autoconf returned\n");
  
  #if CONFIG_DTRACE
 -	dtrace_postinit();
@@ -1248,26 +1249,94 @@ index bb558ee..ce47858 100644
 +	 */
 +	/* dtrace_postinit(); */
 +	{ extern void kebab_digit(unsigned int); kebab_digit(105); }
++	printf("KEBAB: mark105 (post dtrace_postinit)\n");
  #endif
  
  	/*
-@@ -830,6 +908,7 @@ bsd_init(void)
+@@ -829,65 +909,53 @@ bsd_init(void)
+ #if NETHER > 0
  	/* Register the built-in dlil ethernet interface family */
  	bsd_init_kprintf("calling ether_family_init\n");
- 	ether_family_init();
+-	ether_family_init();
++	/* ether_family_init(); */   /* KEBAB: needs dlil_init(), which is skipped */
 +	{ extern void kebab_digit(unsigned int); kebab_digit(106); }
++	printf("KEBAB: mark106 (post ether_family_init)\n");
  #endif /* ETHER */
  
  #if NETWORKING
-@@ -883,6 +962,7 @@ bsd_init(void)
+ #if CONTENT_FILTER
+-	cfil_init();
++	/* cfil_init(); */
+ #endif
+ 
+ #if PACKET_MANGLER
+-	pkt_mnglr_init();
++	/* pkt_mnglr_init(); */
+ #endif
+ 
+ 	/*
+ 	 * Register subsystems with kernel control handlers
+ 	 */
+-	utun_register_control();
+-#if IPSEC
+-	ipsec_init();
+-#endif /* IPSEC */
+-	netsrc_init();
+-	nstat_init();
+-#if MPTCP
+-	mptcp_control_register();
+-#endif /* MPTCP */
+-
+-#if REMOTE_VIF
+-	rvi_init();
+-#endif /* REMOTE_VIF */
+-
+-#if IF_REDIRECT
+-	if_redirect_init();
+-#endif /* REDIRECT */
+-
+-#if KCTL_TEST
+-	kctl_test_init();
+-#endif /* KCTL_TEST */
+-
+ 	/*
+-	 * The the networking stack is now initialized so it is a good time to call
+-	 * the clients that are waiting for the networking stack to be usable.
++	 * KEBAB: every networking initialiser in this block needs the dlil, socket
++	 * and domain setup that is skipped above on this bring-up, so they are all
++	 * disabled until the network stack is brought up for real.
+ 	 */
+-	bsd_init_kprintf("calling net_init_run\n");
+-	net_init_run();
++	{ extern void kebab_digit(unsigned int); kebab_digit(114); }
++	printf("KEBAB: mark114 (post networking block)\n");
+ #endif /* NETWORKING */
+ 
+ 	bsd_init_kprintf("calling inittodr\n");
++	printf("KEBAB: inittodr enter\n");
+ 	inittodr(0);
++	printf("KEBAB: inittodr returned\n");
++	{ extern void kebab_digit(unsigned int); kebab_digit(115); }
+ 
+ 	/* Mount the root file system. */
+ 	while (TRUE) {
+ 		int err;
  
  		bsd_init_kprintf("calling setconf\n");
++		printf("KEBAB: setconf enter\n");
  		setconf();
++		printf("KEBAB: setconf returned\n");
 +		{ extern void kebab_digit(unsigned int); kebab_digit(75); }
  #if CONFIG_NETBOOT
  		netboot = (mountroot == netboot_mountroot);
  #endif
-@@ -1103,21 +1183,55 @@ bsdinit_task(void)
+ 
+ 		bsd_init_kprintf("vfs_mountroot\n");
++	{ extern void kebab_digit(unsigned int); kebab_digit(116); }
+ 		if (0 == (err = vfs_mountroot())) {
+ 			break;
+ 		}
+@@ -1103,21 +1171,55 @@ bsdinit_task(void)
  kern_return_t
  bsd_autoconf(void)
  {
@@ -1326,7 +1395,7 @@ index bb558ee..ce47858 100644
  }
  
  
-@@ -1129,7 +1243,9 @@ setconf(void)
+@@ -1129,7 +1231,9 @@ setconf(void)
  	u_int32_t       flags;
  	kern_return_t   err;
  
@@ -1824,10 +1893,10 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..751ab29 100644
+index 8fe43b6..454cf99 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -341,11 +341,342 @@ arm_setup_pre_sign(void)
+@@ -341,11 +341,336 @@ arm_setup_pre_sign(void)
   *		Function:		Runs on the boot CPU, once, on entry from iBoot.
   */
  
@@ -2066,12 +2135,6 @@ index 8fe43b6..751ab29 100644
 +			row[x] = 0;
 +		}
 +	}
-+	/*
-+	 * KEBAB: refreshing the big-text log on every marker keeps the panel
-+	 * readable without touching the video console's font or scroll code.
-+	 */
-+	kebab_log_dump();
-+
 +	if (value < 10) {
 +		kebab_digit_at(fb, value, 500, 2300);
 +	} else if (value < 100) {
@@ -2170,7 +2233,7 @@ index 8fe43b6..751ab29 100644
  	unsigned int    maxmem;
  	uint32_t        memsize;
  	uint64_t        xmaxmem;
-@@ -354,14 +685,17 @@ arm_init(
+@@ -354,14 +679,17 @@ arm_init(
  	unsigned int dt_entry_size = 0;
  
  	arm_setup_pre_sign();
@@ -2188,7 +2251,7 @@ index 8fe43b6..751ab29 100644
  #if defined(HAS_APPLE_PAC)
  	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
  	BootCpuData.rop_key = ml_default_rop_pid();
-@@ -369,6 +703,7 @@ arm_init(
+@@ -369,6 +697,7 @@ arm_init(
  #endif /* defined(HAS_APPLE_PAC) */
  
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
@@ -2196,7 +2259,7 @@ index 8fe43b6..751ab29 100644
  
  #if __arm64__
  	configure_timer_apple_regs();
-@@ -377,6 +712,7 @@ arm_init(
+@@ -377,6 +706,7 @@ arm_init(
  
  	configure_misc_apple_boot_args();
  	configure_misc_apple_regs(true);
@@ -2204,7 +2267,7 @@ index 8fe43b6..751ab29 100644
  
  #if (DEVELOPMENT || DEBUG)
  	unsigned long const *platform_stall_ptr = NULL;
-@@ -392,6 +728,7 @@ arm_init(
+@@ -392,6 +722,7 @@ arm_init(
  	}
  
  	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_ARM_INIT);
@@ -2212,7 +2275,7 @@ index 8fe43b6..751ab29 100644
  
  	chosen = NULL; // Force a re-lookup later on since VM addresses are not final at this point
  	dt_entry_size = 0;
-@@ -399,6 +736,10 @@ arm_init(
+@@ -399,6 +730,10 @@ arm_init(
  
  
  	{
@@ -2223,7 +2286,7 @@ index 8fe43b6..751ab29 100644
  		/*
  		 * Select the advertised kernel page size.
  		 */
-@@ -417,8 +758,14 @@ arm_init(
+@@ -417,8 +752,14 @@ arm_init(
  			PAGE_SHIFT_CONST = ARM_PGSHIFT;
  		}
  
@@ -2238,7 +2301,7 @@ index 8fe43b6..751ab29 100644
  #ifdef  APPLETYPHOON
  		if (PE_parse_boot_argn("cpus_defeatures", &cpus_defeatures, sizeof(cpus_defeatures))) {
  			if ((cpus_defeatures & 0xF) != 0) {
-@@ -430,6 +777,13 @@ arm_init(
+@@ -430,6 +771,13 @@ arm_init(
  #endif
  
  	ml_parse_cpu_topology();
@@ -2252,7 +2315,7 @@ index 8fe43b6..751ab29 100644
  
  
  	master_cpu = ml_get_boot_cpu_number();
-@@ -450,6 +804,7 @@ arm_init(
+@@ -450,6 +798,7 @@ arm_init(
  	thread->machine.CpuDatap = &BootCpuData;
  	thread->machine.pcpu_data_base = (vm_offset_t)0;
  	machine_set_current_thread(thread);
@@ -2260,7 +2323,7 @@ index 8fe43b6..751ab29 100644
  
  	/*
  	 * Preemption is enabled for this thread so that it can lock mutexes without
-@@ -459,11 +814,13 @@ arm_init(
+@@ -459,11 +808,13 @@ arm_init(
  	 */
  	thread->machine.preemption_count = 0;
  	cpu_bootstrap();
@@ -2274,7 +2337,7 @@ index 8fe43b6..751ab29 100644
  
  	/*
  	 * Initialize the timer callout world
-@@ -471,8 +828,10 @@ arm_init(
+@@ -471,8 +822,10 @@ arm_init(
  	timer_call_init();
  
  	cpu_init();
@@ -2285,7 +2348,7 @@ index 8fe43b6..751ab29 100644
  
  	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
  		xmaxmem = (uint64_t) maxmem * (1024 * 1024);
-@@ -520,6 +879,8 @@ arm_init(
+@@ -520,6 +873,8 @@ arm_init(
  #endif  /* __ARM_PAN_AVAILABLE__ */
  
  	arm_vm_init(xmaxmem, args);
@@ -2294,7 +2357,7 @@ index 8fe43b6..751ab29 100644
  
  	if (debug_boot_arg) {
  		patch_low_glo();
-@@ -527,14 +888,19 @@ arm_init(
+@@ -527,14 +882,19 @@ arm_init(
  
  #if __arm64__ && WITH_CLASSIC_S2R
  	sleep_token_buffer_init();
@@ -2314,7 +2377,7 @@ index 8fe43b6..751ab29 100644
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -574,10 +940,36 @@ arm_init(
+@@ -574,10 +934,36 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
@@ -2351,7 +2414,7 @@ index 8fe43b6..751ab29 100644
  
  #if __arm64__
  #if DEBUG
-@@ -586,8 +978,10 @@ arm_init(
+@@ -586,8 +972,10 @@ arm_init(
  #endif
  
  	cpu_machine_idle_init(TRUE);
@@ -2362,7 +2425,7 @@ index 8fe43b6..751ab29 100644
  
  #if __arm64__
  	extern bool cpu_config_correct;
-@@ -596,6 +990,7 @@ arm_init(
+@@ -596,6 +984,7 @@ arm_init(
  	}
  
  	ml_map_cpu_pio();
@@ -2370,7 +2433,7 @@ index 8fe43b6..751ab29 100644
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(true);
-@@ -604,14 +999,17 @@ arm_init(
+@@ -604,14 +993,17 @@ arm_init(
  #endif
  
  	cpu_timebase_init(TRUE);
@@ -2390,7 +2453,7 @@ index 8fe43b6..751ab29 100644
  
  
  #if HIBERNATION
-@@ -640,6 +1038,7 @@ arm_init(
+@@ -640,6 +1032,7 @@ arm_init(
  
  	gDramBase = *dram_base;
  	gDramSize = *dram_size;
@@ -2398,7 +2461,7 @@ index 8fe43b6..751ab29 100644
  
  	/*
  	 * Initialize the stack protector for all future calls
-@@ -653,6 +1052,7 @@ arm_init(
+@@ -653,6 +1046,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);

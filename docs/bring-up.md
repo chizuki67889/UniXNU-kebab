@@ -1702,3 +1702,38 @@ Status of the DTrace family in this port: `dtrace_init`, `helper_init`,
 `profile_init` (pseudo indices 6..13) and now `dtrace_postinit()` are all
 skipped.  Re-enabling them needs a working DTrace core, which in turn needs the
 timer/interrupt plumbing that is still missing.
+
+Update (12-03): bsd_autoconf completes and the fault after it is bracketed.
+
+`noBootLog136` (photographed) reads
+
+    KEBAB: IOKitBSDInit enter
+    IOService: not registry member at registerService()
+    KEBAB: IOKitBSDInit returned 0
+    KEBAB: bsd_autoconf returned
+    panic(cpu 0 caller 0xfffffff0073d320): Kernel data abort
+          at pc 0xfffffff00745304c, lr 0xfffffff007453140
+
+So `bsd_autoconf()` (marks 107..111) is complete and the data abort follows it.
+`ether_family_init()` needed `dlil_init()` and is now disabled together with the
+whole networking tail of `bsd_init` (cfil/pkt_mnglr/utun/ipsec/netsrc/nstat/
+mptcp/rvi/if_redirect/kctl_test/net_init_run), all of which depend on the
+`dlil`/`socket`/`domain` initialisers that this bring-up skips (build 138).
+
+The faulting PC/LR still resolve into `_dtrace_vcanload` (0x7453044..0x7453158)
+with `pc` at +8 and `lr` inside the same function, and the prelinked kernel's
+`__TEXT vmaddr` is 0xfffffff007004000, so the symbol mapping is valid: the abort
+really happens inside DTrace code even though `dtrace_postinit()` is skipped.
+That is the open question for the next session.
+
+To answer it without guessing, build 139 prints one line per statement after
+`bsd_autoconf`:
+
+    KEBAB: mark105 (post dtrace_postinit)
+    KEBAB: mark106 (post ether_family_init)
+    KEBAB: mark114 (post networking block)
+    KEBAB: inittodr enter / returned
+    KEBAB: setconf enter / returned
+
+The last line before the abort names the statement.  A photograph of
+`noBootLog139` is pending.
