@@ -1761,3 +1761,47 @@ This also explains why the faulting PC kept looking like `_dtrace_vcanload`:
 the data abort is reported for a store, and the recorded PC/LR did not match the
 marker code we expected, so the address attribution needs to be revisited once
 the digits are out of the way.
+
+Update (12-04): BSD init reaches the root-device path and the UFS controller
+answers.  With every networking/DTrace init skipped the trace tail of
+`noBootLog141` reads
+
+    KEBAB: mark104
+    KEBAB: mark105
+    KEBAB: mark105b (post loopattach/gif/pflog)
+    KEBAB: mark106
+    KEBAB: mark114
+    KEBAB: inittodr enter / returned
+    KEBAB: mark115
+    KEBAB: setconf enter
+    KEBAB: mark112
+
+so `bsd_autoconf`, `inittodr` and `setconf` all run and `IOFindBSDRoot` is
+entered.  The first blocker there was the device tree: the ADT carried no
+`/kebab-ufs` node.
+
+Root cause: schema v2 boards build the ADT with the framework's
+`devicetree.generate()` from the board DTS, not with the device repo's
+`make-kebab-adt.py`, so the node the latter creates never existed.  It is now
+injected by `generate()` when the board sets `[adt] kebab_ufs_base` /
+`kebab_ufs_size` (both added to board.toml), packed as two little-endian 64-bit
+cells because `kebab_ufs.c` memcpy()s the property.  Verified: the payload ADT
+now contains `kebab-ufs`.
+
+With the node in place (`noBootLog142b`) the UFS host controller responds:
+
+    KEBAB UFS: mapping 0x1d84000 size 0x30000
+    KEBAB UFS: mapped at 0xfffffffbf55fc000
+    KEBAB UFS: VER 0x300 CAP 0x1587031f HCE 0x1 HCS 0x1
+
+`HCE`/`HCS` are both set, so ABL left the controller running.  The 1 MiB bounce
+buffer made `kmem_alloc_contig()` the next suspect; it was reduced to 64 KiB and
+the allocation now succeeds:
+
+    KEBAB UFS: kmem_alloc_contig 81920 bytes align 0x3fff max_pnum 0x0
+    KEBAB UFS: kmem_alloc_contig -> 0x0 dma 0xf1...
+
+A data abort follows immediately, so the next step is inside the
+`pmap_find_phys()`/contiguity-check block that runs after the allocation; build
+144 adds a trace around each of those statements (built but not yet flashed when
+the session stopped).

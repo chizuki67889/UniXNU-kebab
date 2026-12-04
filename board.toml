@@ -153,6 +153,12 @@ kernel_offset = 0x8000
 tags_offset = 0x100
 dtb_offset = 0x1f00000
 
+[adt]
+# Absolute UFS host-controller window; the BSD UFS driver reads it from the
+# root /kebab-ufs node as two little-endian 64-bit cells.
+kebab_ufs_base = 0x01D84000
+kebab_ufs_size = 0x30000
+
 [adt.chosen.u32]
 display-scale = 2
 display-rotation = 0

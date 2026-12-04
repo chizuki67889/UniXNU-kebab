@@ -45,10 +45,10 @@ index 19b4065..4f8203d 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..33d1176
+index 0000000..0dafb24
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,910 @@
+@@ -0,0 +1,929 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -122,7 +122,7 @@ index 0000000..33d1176
 +#define UFS_MMIO_SIZE   0x30000u
 +
 +#define UFS_BLOCK       4096u
-+#define BOUNCE_SIZE     (1u << 20)
++#define BOUNCE_SIZE     (64u << 10)   /* KEBAB: 1 MiB contiguous was too large this early */
 +#define PRDT_CHUNK      (256u << 10)            /* PRDT byte count field: 18 bits */
 +#define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
 +#define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
@@ -758,6 +758,7 @@ index 0000000..33d1176
 +static int
 +kebab_ufs_init(void)
 +{
++	printf("KEBAB UFS: init enter\n");
 +	kebab_ufs_mark(0, 0xFFFF8000u);
 +	DTEntry node;
 +	const void *prop = NULL;
@@ -784,7 +785,10 @@ index 0000000..33d1176
 +		return EINVAL;
 +	}
 +
++	printf("KEBAB UFS: mapping 0x%llx size 0x%x\n",
++	    (unsigned long long)reg[0], (unsigned int)UFS_MMIO_SIZE);
 +	su.regs = ml_io_map((vm_offset_t)reg[0], UFS_MMIO_SIZE);
++	printf("KEBAB UFS: mapped at %p\n", (void *)su.regs);
 +	if (!su.regs) {
 +		return ENOMEM;
 +	}
@@ -798,28 +802,43 @@ index 0000000..33d1176
 +		return ENXIO;
 +	}
 +	ppnum_t max_pnum = (cap & CAP_64AS) ? 0 : (ppnum_t)atop_64(UINT32_MAX);
-+	if (kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, 0x3fff, max_pnum, 0,
-+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++	printf("KEBAB UFS: kmem_alloc_contig %u bytes align 0x%x max_pnum 0x%x\n",
++	    (unsigned int)DMA_SIZE, 0x3fff, (unsigned int)max_pnum);
++	kern_return_t kebab_kr = kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, 0x3fff, max_pnum, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++	printf("KEBAB UFS: kmem_alloc_contig -> 0x%x dma 0x%llx\n",
++	    (unsigned int)kebab_kr, (unsigned long long)(kebab_kr == KERN_SUCCESS ? su.dma : 0));
++	if (kebab_kr != KERN_SUCCESS) {
 +		printf("KEBAB UFS: no contiguous DMA memory\n");
 +		return ENOMEM;
 +	}
++	printf("KEBAB UFS: pmap_find_phys enter va 0x%llx\n",
++	    (unsigned long long)su.dma);
 +	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)su.dma);
++	printf("KEBAB UFS: pmap_find_phys -> pn 0x%x\n", (unsigned int)pn);
 +	if (!pn) {
 +		return ENOMEM;
 +	}
 +	su.dma_pa = ptoa_64(pn);
++	printf("KEBAB UFS: dma_pa 0x%llx va_align 0x%llx pa_align 0x%llx\n",
++	    (unsigned long long)su.dma_pa,
++	    (unsigned long long)(su.dma & 0x3fff),
++	    (unsigned long long)(su.dma_pa & 0x3fff));
 +	if ((su.dma & 0x3fff) || (su.dma_pa & 0x3fff) ||
 +	    (!(cap & CAP_64AS) && su.dma_pa + DMA_SIZE - 1 > UINT32_MAX)) {
 +		return EINVAL;
 +	}
 +	/* kmem_alloc_contig wires contiguous pages; verify before publishing DMA. */
++	printf("KEBAB UFS: verifying %u bytes of contiguity\n", (unsigned int)DMA_SIZE);
 +	for (vm_size_t off = 0; off < DMA_SIZE; off += 0x4000) {
 +		ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)(su.dma + off));
 +		if (!page || ptoa_64(page) != su.dma_pa + off) {
-+			printf("KEBAB UFS: noncontiguous DMA allocation\n");
++			printf("KEBAB UFS: noncontiguous DMA allocation at +0x%llx\n",
++			    (unsigned long long)off);
 +			return ENOMEM;
 +		}
 +	}
++	printf("KEBAB UFS: contiguity ok\n");
 +	printf("KEBAB UFS: DMA PA 0x%llx size 0x%x (firmware must allow physical DMA)\n",
 +	    su.dma_pa, DMA_SIZE);
 +	su.lun = 0;
@@ -960,7 +979,7 @@ index 0000000..33d1176
 +}
 +#endif /* __arm64__ */
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index bb558ee..c1c15be 100644
+index bb558ee..a03d8c8 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -203,6 +203,35 @@
@@ -1229,7 +1248,7 @@ index bb558ee..c1c15be 100644
  
  	/* Fixup memorystatus fields of the kernel process (only for logging purposes) */
  	kernproc->p_memstat_state |= P_MEMSTAT_INTERNAL;
-@@ -798,12 +868,22 @@ bsd_init(void)
+@@ -798,12 +868,21 @@ bsd_init(void)
  
  	bsd_init_kprintf("calling sysctl_mib_init\n");
  	sysctl_mib_init();
@@ -1248,19 +1267,36 @@ index bb558ee..c1c15be 100644
 +	 * the interpreter data-aborts.  Skip it with the rest of the DTrace family.
 +	 */
 +	/* dtrace_postinit(); */
-+	{ extern void kebab_digit(unsigned int); kebab_digit(105); }
-+	printf("KEBAB: mark105 (post dtrace_postinit)\n");
++	printf("KEBAB: mark105\n");
  #endif
  
  	/*
-@@ -829,65 +909,53 @@ bsd_init(void)
+@@ -814,80 +893,67 @@ bsd_init(void)
+ #include <loop.h>
+ #if NLOOP > 0
+ 	bsd_init_kprintf("calling loopattach\n");
+-	loopattach();                   /* XXX */
++	/* loopattach(); */   /* KEBAB: the dlil/socket init it needs is skipped */
+ #endif
+ #if NGIF
+ 	/* Initialize gif interface (after lo0) */
+-	gif_init();
++	/* gif_init(); */
+ #endif
+ 
+ #if PFLOG
+ 	/* Initialize packet filter log interface */
+-	pfloginit();
++	/* pfloginit(); */
+ #endif /* PFLOG */
+ 
++	printf("KEBAB: mark105b (post loopattach/gif/pflog)\n");
  #if NETHER > 0
  	/* Register the built-in dlil ethernet interface family */
  	bsd_init_kprintf("calling ether_family_init\n");
 -	ether_family_init();
 +	/* ether_family_init(); */   /* KEBAB: needs dlil_init(), which is skipped */
-+	{ extern void kebab_digit(unsigned int); kebab_digit(106); }
-+	printf("KEBAB: mark106 (post ether_family_init)\n");
++	printf("KEBAB: mark106\n");
  #endif /* ETHER */
  
  #if NETWORKING
@@ -1308,15 +1344,14 @@ index bb558ee..c1c15be 100644
  	 */
 -	bsd_init_kprintf("calling net_init_run\n");
 -	net_init_run();
-+	{ extern void kebab_digit(unsigned int); kebab_digit(114); }
-+	printf("KEBAB: mark114 (post networking block)\n");
++	printf("KEBAB: mark114\n");
  #endif /* NETWORKING */
  
  	bsd_init_kprintf("calling inittodr\n");
 +	printf("KEBAB: inittodr enter\n");
  	inittodr(0);
 +	printf("KEBAB: inittodr returned\n");
-+	{ extern void kebab_digit(unsigned int); kebab_digit(115); }
++	printf("KEBAB: mark115\n");
  
  	/* Mount the root file system. */
  	while (TRUE) {
@@ -1326,24 +1361,24 @@ index bb558ee..c1c15be 100644
 +		printf("KEBAB: setconf enter\n");
  		setconf();
 +		printf("KEBAB: setconf returned\n");
-+		{ extern void kebab_digit(unsigned int); kebab_digit(75); }
++		printf("KEBAB: mark75\n");
  #if CONFIG_NETBOOT
  		netboot = (mountroot == netboot_mountroot);
  #endif
  
  		bsd_init_kprintf("vfs_mountroot\n");
-+	{ extern void kebab_digit(unsigned int); kebab_digit(116); }
++	printf("KEBAB: mark116\n");
  		if (0 == (err = vfs_mountroot())) {
  			break;
  		}
-@@ -1103,21 +1171,55 @@ bsdinit_task(void)
+@@ -1103,21 +1169,55 @@ bsdinit_task(void)
  kern_return_t
  bsd_autoconf(void)
  {
-+	{ extern void kebab_digit(unsigned int); kebab_digit(107); }
++	printf("KEBAB: mark107\n");
  	kprintf("bsd_autoconf: calling kminit\n");
  	kminit();
-+	{ extern void kebab_digit(unsigned int); kebab_digit(108); }
++	printf("KEBAB: mark108\n");
  
  	/*
  	 * Early startup for bsd pseudodevices.
@@ -1384,24 +1419,24 @@ index bb558ee..c1c15be 100644
  	}
 -
 -	return IOKitBSDInit();
-+	{ extern void kebab_digit(unsigned int); kebab_digit(109); }
++	printf("KEBAB: mark109\n");
 +
-+	{ extern void kebab_digit(unsigned int); kebab_digit(110); }
++	printf("KEBAB: mark110\n");
 +	printf("KEBAB: IOKitBSDInit enter\n");
 +	kern_return_t kebab_ret = IOKitBSDInit();
 +	printf("KEBAB: IOKitBSDInit returned %d\n", (int)kebab_ret);
-+	{ extern void kebab_digit(unsigned int); kebab_digit(111); }
++	printf("KEBAB: mark111\n");
 +	return kebab_ret;
  }
  
  
-@@ -1129,7 +1231,9 @@ setconf(void)
+@@ -1129,7 +1229,9 @@ setconf(void)
  	u_int32_t       flags;
  	kern_return_t   err;
  
-+	{ extern void kebab_digit(unsigned int); kebab_digit(112); }
++	printf("KEBAB: mark112\n");
  	err = IOFindBSDRoot(rootdevice, sizeof(rootdevice), &rootdev, &flags);
-+	{ extern void kebab_digit(unsigned int); kebab_digit(113); }
++	printf("KEBAB: mark113\n");
  	if (err) {
  		printf("setconf: IOFindBSDRoot returned an error (%d);"
  		    "setting rootdevice to 'sd0a'.\n", err);     /* XXX DEBUG TEMP */
