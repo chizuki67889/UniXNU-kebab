@@ -45,10 +45,10 @@ index 19b4065..4f8203d 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..2830aaf
+index 0000000..507d3b1
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,943 @@
+@@ -0,0 +1,947 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -157,6 +157,8 @@ index 0000000..2830aaf
 +	vm_offset_t regs;
 +	vm_offset_t dma;                        /* kernel VA of the DMA allocation */
 +	uint64_t dma_pa;
++	void *utrl;				/* adopted request list, NULL for our own */
++	uint64_t utrl_pa;
 +	uint8_t lun;
 +	uint64_t device_blocks;
 +	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
@@ -285,7 +287,8 @@ index 0000000..2830aaf
 +static int
 +ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 +{
-+	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
++	struct utrd *utrd = su.utrl ? (struct utrd *)su.utrl
++	    : (struct utrd *)(su.dma + DMA_UTRL);
 +	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
 +	uint64_t ucd_pa = su.dma_pa + DMA_UCD, bounce_pa = su.dma_pa + DMA_BOUNCE;
 +
@@ -314,7 +317,12 @@ index 0000000..2830aaf
 +	memcpy(&ucd->cmd[16], cdb, cdb_len);
 +
 +	/* DD: 1 = memory to device, 2 = device to memory. */
-+	utrd->dw0 = (1u << 28) | ((len ? (write ? 1u : 2u) : 0u) << 25) | (1u << 24);
++	/*
++	 * KEBAB: bit 24 is CT (0 = UTP command, 1 = task management).  Setting it
++	 * made the host parse the UCD as a task-management UPIU and the command
++	 * DMA faulted the bus (EDL).  Match the reference driver: 0x10000000 | DD.
++	 */
++	utrd->dw0 = 0x10000000u | ((len ? (write ? 1u : 2u) : 0u) << 25);
 +	utrd->dw2 = 0x0f;                       /* OCS invalid until updated */
 +	utrd->ucdba = (uint32_t)ucd_pa;
 +	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
@@ -330,7 +338,9 @@ index 0000000..2830aaf
 +		utrd->prdt = (1024u / 4) << 16 | n;
 +	}
 +
-+	dma_sync(DMA_UTRL, sizeof(*utrd), true);
++	if (su.utrl == NULL) {
++		dma_sync(DMA_UTRL, sizeof(*utrd), true);
++	}
 +	dma_sync(DMA_UCD, sizeof(*ucd), true);
 +	if (len) {
 +		dma_sync(DMA_BOUNCE, len, true);
@@ -496,48 +506,41 @@ index 0000000..2830aaf
 +	return ENOENT;
 +}
 +
++/*
++ * KEBAB: the firmware leaves the host running with an empty request list
++ * (HCS 0x101, UTRLDBR 0).  Halting it works (HCS clears) but starting it again
++ * hangs the SoC, so this driver does not touch the control registers at all:
++ * it maps the list the firmware installed and writes its UTRD into slot 0.
++ */
 +static int
 +ufs_take_over_host(void)
 +{
 +	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
++	uint32_t utrlba = ufs_rd(REG_UTRLBA), utrlbau = ufs_rd(REG_UTRLBAU);
++	uint64_t list_pa = (uint64_t)utrlba | ((uint64_t)utrlbau << 32);
++
++	printf("KEBAB UFS: adopt HCE 0x%x HCS 0x%x IS 0x%x UTRLDBR 0x%x list 0x%llx\n",
++	    hce, hcs, ufs_rd(REG_IS), ufs_rd(REG_UTRLDBR), (unsigned long long)list_pa);
 +	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
-+		printf("KEBAB UFS: host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
++		printf("KEBAB UFS: host not ready\n");
++		return ENXIO;
++	}
++	if (list_pa == 0) {
++		printf("KEBAB UFS: host has no request list\n");
 +		return ENXIO;
 +	}
 +	if (ufs_rd(REG_UTRLDBR) || ufs_rd(REG_UTMRLDBR)) {
 +		printf("KEBAB UFS: requests outstanding from the bootloader\n");
 +		return EBUSY;
 +	}
-+	if (ufs_rd(REG_IS) & IS_FATAL) {
-+		printf("KEBAB UFS: firmware left a fatal error: IS 0x%x\n", ufs_rd(REG_IS));
-+		return EIO;
++	uintptr_t mapped = ml_io_map((vm_offset_t)list_pa, 32 * 1024);
++	printf("KEBAB UFS: adopt list mapped at 0x%lx\n", (unsigned long)mapped);
++	if (mapped == 0) {
++		return ENOMEM;
 +	}
-+	ufs_wr(REG_IE, 0);                      /* polled operation */
-+	ufs_wr(REG_UTRIACR, 0);                 /* no interrupt aggregation */
-+	ufs_wr(REG_IS, ufs_rd(REG_IS));
-+	ufs_wr(REG_UTRLRSR, 0);
-+	ufs_wr(REG_UTMRLRSR, 0);                /* no task management in this driver */
-+	if (ufs_wait_reg(REG_UTRLRSR, 1, 0) || ufs_wait_reg(REG_UTMRLRSR, 1, 0) ||
-+	    ufs_rd(REG_UTRLDBR) || ufs_rd(REG_UTMRLDBR)) {
-+		printf("KEBAB UFS: could not stop firmware request lists\n");
-+		return EBUSY;
-+	}
-+	uint64_t list = su.dma_pa + DMA_UTRL;
-+	dma_sync(DMA_UTRL, 1024, true);          /* all 32 possible slots start empty */
-+	ufs_wr(REG_UTRLBA, (uint32_t)list);
-+	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
-+	/* Never ring a doorbell unless the host uses our list. */
-+	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32)) {
-+		printf("KEBAB UFS: host did not take our request list\n");
-+		return EIO;
-+	}
-+	ufs_wr(REG_UTRLRSR, 1);
-+	if (ufs_wait_reg(REG_UTRLRSR, 1, 1) ||
-+	    ufs_wait_reg(REG_HCS, HCS_UTRLRDY, HCS_UTRLRDY)) {
-+		printf("KEBAB UFS: transfer list did not start\n");
-+		ufs_wr(REG_UTRLRSR, 0);
-+		return EIO;
-+	}
++	su.utrl = (void *)mapped;
++	su.utrl_pa = list_pa;
++	printf("KEBAB UFS: adopt ready\n");
 +	return 0;
 +}
 +
@@ -867,6 +870,7 @@ index 0000000..2830aaf
 +		su.writable = true;
 +	}
 +
++
 +	error = ufs_take_over_host();
 +	if (!error) {
 +		static const uint8_t tur[6] = { 0x00 };
@@ -993,7 +997,7 @@ index 0000000..2830aaf
 +}
 +#endif /* __arm64__ */
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index bb558ee..a03d8c8 100644
+index bb558ee..f43f92e 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -203,6 +203,35 @@
@@ -1285,7 +1289,7 @@ index bb558ee..a03d8c8 100644
  #endif
  
  	/*
-@@ -814,80 +893,67 @@ bsd_init(void)
+@@ -814,82 +893,74 @@ bsd_init(void)
  #include <loop.h>
  #if NLOOP > 0
  	bsd_init_kprintf("calling loopattach\n");
@@ -1381,11 +1385,30 @@ index bb558ee..a03d8c8 100644
  #endif
  
  		bsd_init_kprintf("vfs_mountroot\n");
+-		if (0 == (err = vfs_mountroot())) {
+-			break;
 +	printf("KEBAB: mark116\n");
- 		if (0 == (err = vfs_mountroot())) {
- 			break;
++		{
++			int kebab_err = vfs_mountroot();
++			printf("KEBAB: vfs_mountroot -> %d\n", kebab_err);
++			if (kebab_err == 0) {
++				break;
++			}
++			err = kebab_err;
  		}
-@@ -1103,21 +1169,55 @@ bsdinit_task(void)
+ 		rootdevice[0] = '\0';
+ #if CONFIG_NETBOOT
+@@ -908,7 +979,9 @@ bsd_init(void)
+ 		printf("cannot mount root, errno = %d\n", err);
+ 	}
+ 
++	printf("KEBAB: IOSecureBSDRoot enter\n");
+ 	IOSecureBSDRoot(rootdevice);
++	printf("KEBAB: IOSecureBSDRoot returned\n");
+ 
+ 	mountlist.tqh_first->mnt_flag |= MNT_ROOTFS;
+ 
+@@ -1103,21 +1176,55 @@ bsdinit_task(void)
  kern_return_t
  bsd_autoconf(void)
  {
@@ -1444,7 +1467,7 @@ index bb558ee..a03d8c8 100644
  }
  
  
-@@ -1129,7 +1229,9 @@ setconf(void)
+@@ -1129,7 +1236,9 @@ setconf(void)
  	u_int32_t       flags;
  	kern_return_t   err;
  
@@ -1590,6 +1613,66 @@ index 24fb244..91b2cf5 100755
  
  if [ ! -x "${AVAILABILITY_PL}" ] ; then
      echo "Unable to locate ${AVAILABILITY_PL} (or not executable)" >&2
+diff --git a/bsd/vfs/vfs_subr.c b/bsd/vfs/vfs_subr.c
+index 57aece6..55cf189 100644
+--- a/bsd/vfs/vfs_subr.c
++++ b/bsd/vfs/vfs_subr.c
+@@ -1237,8 +1237,10 @@ vfs_mountroot(void)
+ 		KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, error, 0);
+ 		return error;
+ 	}
++	printf("KEBAB: vfs_mountroot enter rootdev 0x%x\n", (unsigned int)rootdev);
+ 	if ((error = bdevvp(rootdev, &rootvp))) {
+ 		printf("vfs_mountroot: can't setup bdevvp\n");
++		printf("KEBAB: bdevvp failed %d\n", error);
+ 
+ 		KDBG_RELEASE(DBG_MOUNTROOT | DBG_FUNC_END, error, 1);
+ 		return error;
+@@ -1258,11 +1260,15 @@ vfs_mountroot(void)
+ 		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
+ 		mp->mnt_devvp = rootvp;
+ 
++		printf("KEBAB: trying fs '%s'\n",
++		    vfsp->vfc_name ? vfsp->vfc_name : "?");
+ 		if (vfsp->vfc_mountroot) {
+ 			error = (*vfsp->vfc_mountroot)(mp, rootvp, ctx);
+ 		} else {
+ 			error = VFS_MOUNT(mp, rootvp, 0, ctx);
+ 		}
++		printf("KEBAB: fs '%s' mount -> %d\n",
++		    vfsp->vfc_name ? vfsp->vfc_name : "?", error);
+ 
+ 		if (!error) {
+ 			if (bdevvp_rootvp != rootvp) {
+@@ -2142,15 +2148,16 @@ bdevvp(dev_t dev, vnode_t *vpp)
+ 	nvp->v_tag = VT_NON;    /* set this to VT_NON so during aliasing it can be replaced */
+ 	vnode_unlock(nvp);
+ 	if ((error = vnode_ref(nvp))) {
+-		panic("bdevvp failed: vnode_ref");
++		/* KEBAB: bring-up: report instead of panicking, so bsd_init can retry */
++		printf("bdevvp: vnode_ref failed %d\n", error);
+ 		return error;
+ 	}
+ 	if ((error = VNOP_FSYNC(nvp, MNT_WAIT, &context))) {
+-		panic("bdevvp failed: fsync");
++		printf("bdevvp: fsync failed %d\n", error);
+ 		return error;
+ 	}
+ 	if ((error = buf_invalidateblks(nvp, BUF_WRITE_DATA, 0, 0))) {
+-		panic("bdevvp failed: invalidateblks");
++		printf("bdevvp: invalidateblks failed %d\n", error);
+ 		return error;
+ 	}
+ 
+@@ -2162,7 +2169,7 @@ bdevvp(dev_t dev, vnode_t *vpp)
+ #endif /* MAC */
+ 
+ 	if ((error = VNOP_OPEN(nvp, FREAD, &context))) {
+-		panic("bdevvp failed: open");
++		printf("bdevvp: open failed %d for dev 0x%x\n", error, (unsigned int)dev);
+ 		return error;
+ 	}
+ 	*vpp = nvp;
 diff --git a/config/MASTER b/config/MASTER
 index cbe6e15..abf9fe9 100644
 --- a/config/MASTER
@@ -1755,7 +1838,7 @@ index d0149a6..80c126f 100644
 +	return true;
  }
 diff --git a/iokit/bsddev/IOKitBSDInit.cpp b/iokit/bsddev/IOKitBSDInit.cpp
-index 92142f7..1f810df 100644
+index 92142f7..b78faf5 100644
 --- a/iokit/bsddev/IOKitBSDInit.cpp
 +++ b/iokit/bsddev/IOKitBSDInit.cpp
 @@ -69,6 +69,10 @@ extern void di_root_ramfile(IORegistryEntry * entry);
@@ -1769,7 +1852,7 @@ index 92142f7..1f810df 100644
  #define ROUNDUP(a, b) (((a) + ((b) - 1)) & (~((b) - 1)))
  
  #define IOPOLLED_COREFILE       (CONFIG_KDP_INTERACTIVE_DEBUGGING)
-@@ -691,6 +695,47 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -691,6 +695,55 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  
  	int xchar, dchar;
  
@@ -1803,7 +1886,15 @@ index 92142f7..1f810df 100644
 +			__asm__ volatile ("dsb sy" ::: "memory");
 +		}
 +		if (ufs_error != 0) {
-+			panic("KEBAB UFS root: %d", ufs_error);
++			/*
++			 * KEBAB: a failing UFS root is expected while the driver is being
++			 * brought up.  Report it and continue, so vfs_mountroot fails
++			 * gracefully and the rest of bsd_init stays observable instead of
++			 * ending in a panic.
++			 */
++			IOLog("KEBAB UFS root unavailable: %d; continuing without it\n",
++			    ufs_error);
++			return kIOReturnNotFound;
 +		}
 +		strlcpy(rootName, "ufsroot0", rootNameSize);
 +		IOLog("BSD root: %s, major %d, minor %d\n", rootName,
@@ -1817,7 +1908,7 @@ index 92142f7..1f810df 100644
  	// stall here for anyone matching on the IOBSD resource to finish (filesystems)
  	matching = IOService::serviceMatching(gIOResourcesKey);
  	assert(matching);
-@@ -720,6 +765,22 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
+@@ -720,6 +773,22 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
  		rdBootVar[0] = 0;
  	}
  
@@ -1942,10 +2033,10 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..454cf99 100644
+index 8fe43b6..99a1215 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
-@@ -341,11 +341,336 @@ arm_setup_pre_sign(void)
+@@ -341,11 +341,351 @@ arm_setup_pre_sign(void)
   *		Function:		Runs on the boot CPU, once, on entry from iBoot.
   */
  
@@ -2020,8 +2111,8 @@ index 8fe43b6..454cf99 100644
 + * into a small ring here, and panic() dumps the tail of it at 3x with the XNU
 + * iso_font so the failure is readable.
 + * ------------------------------------------------------------------ */
-+#define KEBAB_LOG_LINES 14
-+#define KEBAB_LOG_COLS  45
++#define KEBAB_LOG_LINES 18
++#define KEBAB_LOG_COLS  64
 +
 +static char kebab_log_ring[KEBAB_LOG_LINES][KEBAB_LOG_COLS + 1];
 +static int kebab_log_line;
@@ -2069,10 +2160,15 @@ index 8fe43b6..454cf99 100644
 +		kebab_log_ring[kebab_log_line][0] = 0;
 +		return;
 +	}
-+	if (kebab_log_col < KEBAB_LOG_COLS) {
-+		kebab_log_ring[kebab_log_line][kebab_log_col++] = c;
++	if (kebab_log_col >= KEBAB_LOG_COLS) {
++		/* wrap: a long line continues on the next ring line */
 +		kebab_log_ring[kebab_log_line][kebab_log_col] = 0;
++		kebab_log_line = (kebab_log_line + 1) % KEBAB_LOG_LINES;
++		kebab_log_col = 0;
++		kebab_log_ring[kebab_log_line][0] = 0;
 +	}
++	kebab_log_ring[kebab_log_line][kebab_log_col++] = c;
++	kebab_log_ring[kebab_log_line][kebab_log_col] = 0;
 +}
 +
 +static void
@@ -2099,12 +2195,11 @@ index 8fe43b6..454cf99 100644
 +	}
 +}
 +
-+void
-+kebab_log_dump(void)
++static void
++kebab_log_dump_at(unsigned int y_start)
 +{
-+	unsigned int const scale = 3;
-+	unsigned int const line_height = 16 * scale + 6;
-+	unsigned int const y_start = 1350;
++	unsigned int const scale = 2;
++	unsigned int const line_height = 16 * scale + 4;
 +	unsigned int const x_start = 40;
 +	volatile unsigned int *fb;
 +
@@ -2139,6 +2234,17 @@ index 8fe43b6..454cf99 100644
 +		}
 +	}
 +	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
++void kebab_log_dump(void)
++{
++	kebab_log_dump_at(1350);
++}
++
++void kebab_log_dump_top(void)
++{
++	/* KEBAB: draw high, so a panic's register dump below cannot cover it */
++	kebab_log_dump_at(180);
 +}
 +
 +static void
@@ -2282,7 +2388,7 @@ index 8fe43b6..454cf99 100644
  	unsigned int    maxmem;
  	uint32_t        memsize;
  	uint64_t        xmaxmem;
-@@ -354,14 +679,17 @@ arm_init(
+@@ -354,14 +694,17 @@ arm_init(
  	unsigned int dt_entry_size = 0;
  
  	arm_setup_pre_sign();
@@ -2300,7 +2406,7 @@ index 8fe43b6..454cf99 100644
  #if defined(HAS_APPLE_PAC)
  	/* bootstrap cpu process dependent key for kernel has been loaded by start.s */
  	BootCpuData.rop_key = ml_default_rop_pid();
-@@ -369,6 +697,7 @@ arm_init(
+@@ -369,6 +712,7 @@ arm_init(
  #endif /* defined(HAS_APPLE_PAC) */
  
  	PE_init_platform(FALSE, args); /* Get platform expert set up */
@@ -2308,7 +2414,7 @@ index 8fe43b6..454cf99 100644
  
  #if __arm64__
  	configure_timer_apple_regs();
-@@ -377,6 +706,7 @@ arm_init(
+@@ -377,6 +721,7 @@ arm_init(
  
  	configure_misc_apple_boot_args();
  	configure_misc_apple_regs(true);
@@ -2316,7 +2422,7 @@ index 8fe43b6..454cf99 100644
  
  #if (DEVELOPMENT || DEBUG)
  	unsigned long const *platform_stall_ptr = NULL;
-@@ -392,6 +722,7 @@ arm_init(
+@@ -392,6 +737,7 @@ arm_init(
  	}
  
  	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_ARM_INIT);
@@ -2324,7 +2430,7 @@ index 8fe43b6..454cf99 100644
  
  	chosen = NULL; // Force a re-lookup later on since VM addresses are not final at this point
  	dt_entry_size = 0;
-@@ -399,6 +730,10 @@ arm_init(
+@@ -399,6 +745,10 @@ arm_init(
  
  
  	{
@@ -2335,7 +2441,7 @@ index 8fe43b6..454cf99 100644
  		/*
  		 * Select the advertised kernel page size.
  		 */
-@@ -417,8 +752,14 @@ arm_init(
+@@ -417,8 +767,14 @@ arm_init(
  			PAGE_SHIFT_CONST = ARM_PGSHIFT;
  		}
  
@@ -2350,7 +2456,7 @@ index 8fe43b6..454cf99 100644
  #ifdef  APPLETYPHOON
  		if (PE_parse_boot_argn("cpus_defeatures", &cpus_defeatures, sizeof(cpus_defeatures))) {
  			if ((cpus_defeatures & 0xF) != 0) {
-@@ -430,6 +771,13 @@ arm_init(
+@@ -430,6 +786,13 @@ arm_init(
  #endif
  
  	ml_parse_cpu_topology();
@@ -2364,7 +2470,7 @@ index 8fe43b6..454cf99 100644
  
  
  	master_cpu = ml_get_boot_cpu_number();
-@@ -450,6 +798,7 @@ arm_init(
+@@ -450,6 +813,7 @@ arm_init(
  	thread->machine.CpuDatap = &BootCpuData;
  	thread->machine.pcpu_data_base = (vm_offset_t)0;
  	machine_set_current_thread(thread);
@@ -2372,7 +2478,7 @@ index 8fe43b6..454cf99 100644
  
  	/*
  	 * Preemption is enabled for this thread so that it can lock mutexes without
-@@ -459,11 +808,13 @@ arm_init(
+@@ -459,11 +823,13 @@ arm_init(
  	 */
  	thread->machine.preemption_count = 0;
  	cpu_bootstrap();
@@ -2386,7 +2492,7 @@ index 8fe43b6..454cf99 100644
  
  	/*
  	 * Initialize the timer callout world
-@@ -471,8 +822,10 @@ arm_init(
+@@ -471,8 +837,10 @@ arm_init(
  	timer_call_init();
  
  	cpu_init();
@@ -2397,7 +2503,7 @@ index 8fe43b6..454cf99 100644
  
  	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
  		xmaxmem = (uint64_t) maxmem * (1024 * 1024);
-@@ -520,6 +873,8 @@ arm_init(
+@@ -520,6 +888,8 @@ arm_init(
  #endif  /* __ARM_PAN_AVAILABLE__ */
  
  	arm_vm_init(xmaxmem, args);
@@ -2406,7 +2512,7 @@ index 8fe43b6..454cf99 100644
  
  	if (debug_boot_arg) {
  		patch_low_glo();
-@@ -527,14 +882,19 @@ arm_init(
+@@ -527,14 +897,19 @@ arm_init(
  
  #if __arm64__ && WITH_CLASSIC_S2R
  	sleep_token_buffer_init();
@@ -2426,7 +2532,7 @@ index 8fe43b6..454cf99 100644
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -574,10 +934,36 @@ arm_init(
+@@ -574,10 +949,36 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
@@ -2463,7 +2569,7 @@ index 8fe43b6..454cf99 100644
  
  #if __arm64__
  #if DEBUG
-@@ -586,8 +972,10 @@ arm_init(
+@@ -586,8 +987,10 @@ arm_init(
  #endif
  
  	cpu_machine_idle_init(TRUE);
@@ -2474,7 +2580,7 @@ index 8fe43b6..454cf99 100644
  
  #if __arm64__
  	extern bool cpu_config_correct;
-@@ -596,6 +984,7 @@ arm_init(
+@@ -596,6 +999,7 @@ arm_init(
  	}
  
  	ml_map_cpu_pio();
@@ -2482,7 +2588,7 @@ index 8fe43b6..454cf99 100644
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(true);
-@@ -604,14 +993,17 @@ arm_init(
+@@ -604,14 +1008,17 @@ arm_init(
  #endif
  
  	cpu_timebase_init(TRUE);
@@ -2502,7 +2608,7 @@ index 8fe43b6..454cf99 100644
  
  
  #if HIBERNATION
-@@ -640,6 +1032,7 @@ arm_init(
+@@ -640,6 +1047,7 @@ arm_init(
  
  	gDramBase = *dram_base;
  	gDramSize = *dram_size;
@@ -2510,7 +2616,7 @@ index 8fe43b6..454cf99 100644
  
  	/*
  	 * Initialize the stack protector for all future calls
-@@ -653,6 +1046,7 @@ arm_init(
+@@ -653,6 +1061,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);
@@ -3580,17 +3686,19 @@ index 4c1edf1..2a6cc87 100644
  		VCPUTC_LOCK_LOCK();
  		if (gc_enabled) {
 diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
-index e9daeed..d867a5f 100644
+index e9daeed..0485581 100644
 --- a/osfmk/kern/debug.c
 +++ b/osfmk/kern/debug.c
-@@ -1368,6 +1368,11 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
+@@ -1368,6 +1368,13 @@ debugger_collect_diagnostics(unsigned int exception, unsigned int code, unsigned
  #pragma clang diagnostic pop
  		}
  		paniclog_append_noflush("\n");
 +		/* KEBAB: redraw the tail of the log big, so the panel is readable */
 +		{
 +			extern void kebab_log_dump(void);
++			extern void kebab_log_dump_top(void);
 +			kebab_log_dump();
++			kebab_log_dump_top();   /* KEBAB: survives the register dump below */
 +		}
  	}
  #if defined(__x86_64__)

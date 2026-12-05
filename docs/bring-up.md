@@ -1836,3 +1836,42 @@ hard fault rather than a kernel panic.  Likely causes, to investigate next:
    without halting it first.
 
 The device needs a stock `boot_a` (or an MSM/QFIL flash) to come back.
+
+Update (12-05b): three UFS takeover strategies, all of them end in EDL.
+
+With `/kebab-ufs` in the ADT the host answers (`VER 0x300 CAP 0x1587031f
+HCE 0x1 HCS 0x101`) and the DMA window is aligned (4 KiB pages mean the
+physical run has to be slid to a 16 KiB boundary; only the physical address
+matters).  Then:
+
+1. **Program while running** (`noBootLog146`): writing UTRLRSR/UTRLBA on a
+   running host dropped the SoC into EDL.
+2. **Halt, program, restart** (`noBootLog153`): `HCE=0` works and `HCS` reads
+   back 0, but `HCE=1` never comes back and the boot hangs there.
+3. **Adopt the firmware's list** (`noBootLog154`): mapping the UTRLBA the
+   firmware installed works (`adopt ready`), but ringing the doorbell with our
+   UTRD hard-faults the SoC.  Clearing the UTRD CT bit (bit 24 - the reference
+   driver writes `0x10000000 | DD`, this driver had `... | (1 << 24)`, which
+   made the host parse the UCD as a task-management UPIU) did not change the
+   result (`noBootLog155`).
+
+Key facts gathered along the way:
+
+* `bsd/vfs/vfs_subr.c`: `bdevvp()` panics when the bdevsw entry is missing; the
+  four panics now return errors, so a missing root device prints
+  `bdevvp: open failed ...` and `vfs_mountroot` returns, letting bsd_init retry
+  instead of panicking.
+* `vfs_mountroot` is reached (`KEBAB: vfs_mountroot enter rootdev 0x6000000`)
+  and fails on the missing block device, as expected without a UFS root.
+* On kona the UFS stream is *unmatched* in the apps-SMMU (the only valid SMR
+  belongs to the display, 0x820/0x402), so its DMA is physical and the SMMU must
+  not be touched - see the reference driver `drivers/Sm8250Ufs/NativeUfs.cpp` in
+  github.com/ye3912/unixnu-oneplus-8-pro.  That repository (OnePlus 8 Pro,
+  SM8250, same iPadOS 17.7.11 profile) is the working sibling port; its root is
+  an APFS **Data ramdisk** matched by `root_match_volume_uuid`, and
+  github.com/ye3912/apfs builds that seed from the public IPSW in Actions.
+
+Because the first DMA faults even with a correct UTRD, driving this controller
+needs the cold-start sequence (clocks, PHY tables, link startup, ICE) that the
+reference driver implements in ~4800 lines.  The cheaper path to a running
+system is the 8 Pro's ramdisk root.
