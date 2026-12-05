@@ -1903,3 +1903,33 @@ userland, built on its own Mu-Silicium tree and a `xnu-8796` patch series
 (`patches/xnu-8796-kebab/0070-kebab-ufs-driver.patch` is the same takeover code
 we have).  Continuing this 4 KiB / iPadOS 17.7.11 fork means reproducing their
 whole hardware layer; the alternative is to adopt their base and adapt it.
+
+Decision (12-05, end of session): continue on this 4 KiB / iPadOS 17.7.11
+branch (option B) rather than adopting the sibling repository.
+
+The remaining work is the hardware layer the working port already has, in this
+order of value:
+
+1. **UFS command DMA.** The controller answers, can be halted, and accepts an
+   adopted list, yet the first command still hard-faults the bus.  The reference
+   driver that works on this device is
+   `patches/xnu-8796-kebab/0070-kebab-ufs-driver.patch` in
+   github.com/GFander/UniXNU-kebab (16 KiB pages, own Mu-Silicium tree).  Compare
+   the parts this fork does not have: UIC error acknowledgement, the ICE/session
+   state around the data path, and the XPU/NoC view of the buffer's physical
+   range.  Everything else (UTRD layout, CT bit, takeover order, list adoption,
+   alignment) has been checked against it already.
+2. **A low DRAM carveout.** The low 4 GiB has no free contiguous run at bsd_init
+   (`vm_page_find_contiguous(max=24, low=1048576)` scans a single page), so the
+   working low-memory command block could not be placed.  A reserved region
+   described in the ADT (as the reference port does for its windows) would make
+   the placement deterministic.
+3. **Display and USB console.** The sibling port has a working CDC-ACM kernel
+   console, which would replace photographs entirely; that needs the USB device
+   controller side of this SoC.
+
+Until (1) is solved the port stops in the root-mount loop, which is now graceful
+and readable:
+`KEBAB: root mount failed 3 times (errno 19), stopping here`.
+`noBootLog158` is the last image that reaches that state safely; `noBootLog159`
+(16 KiB low command block) black-screens and should not be reflashed.
