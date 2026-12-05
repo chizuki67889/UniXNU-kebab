@@ -1875,3 +1875,31 @@ Because the first DMA faults even with a correct UTRD, driving this controller
 needs the cold-start sequence (clocks, PHY tables, link startup, ICE) that the
 reference driver implements in ~4800 lines.  The cheaper path to a running
 system is the 8 Pro's ramdisk root.
+
+Update (12-05c): the first UFS command still hard-faults, even with the DMA
+window fixed.
+
+Established along the way:
+
+* `bdevvp()` no longer panics on a missing bdevsw entry; bsd_init now prints
+  `root mount failed 3 times (errno 19), stopping here` and stays on that screen
+  instead of scrolling or panicking.
+* `kmem_alloc_contig()` with `max_pnum = atop(4 GiB)` finds no free run at this
+  point: `vm_page_find_contiguous(max=24, low=1048576)` scans one page and
+  yields nothing, so the low 4 GiB is effectively full (our window starts around
+  2.5 GiB and the kernel, zones and boot buffers occupy it).
+* Allocating anywhere puts the buffer at 0x20bd1c000 (8.4 GiB); submitting a
+  command with that address hard-faults the SoC, and 8.4 GiB is above the range
+  the reference port uses.
+* The last attempt allocated a *16 KiB* command block (UTRL page, UCD page and
+  an 8 KiB bounce buffer) below 4 GiB and pointed the UTRD/UCD/data at it.  The
+  panel went black, i.e. the command still faults the bus.
+
+So the remaining difference from the working port is not the UTRD format, the
+command type bit or the address window.  The reference port for this exact
+device is github.com/GFander/UniXNU-kebab - 8 cores, real UFS + APFS + encrypted
+Data, SpringBoard, GPU - but it is a **16 KiB page** kernel with iOS 16.7.16
+userland, built on its own Mu-Silicium tree and a `xnu-8796` patch series
+(`patches/xnu-8796-kebab/0070-kebab-ufs-driver.patch` is the same takeover code
+we have).  Continuing this 4 KiB / iPadOS 17.7.11 fork means reproducing their
+whole hardware layer; the alternative is to adopt their base and adapt it.
