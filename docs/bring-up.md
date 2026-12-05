@@ -1805,3 +1805,34 @@ A data abort follows immediately, so the next step is inside the
 `pmap_find_phys()`/contiguity-check block that runs after the allocation; build
 144 adds a trace around each of those statements (built but not yet flashed when
 the session stopped).
+
+Update (12-05): the UFS DMA path is reached but touching the controller this way
+hard-faults the SoC.
+
+Progress on `noBootLog144` (photographed):
+
+    KEBAB UFS: VER 0x300 CAP 0x1587031f HCE 0x1
+    KEBAB UFS: kmem_alloc_contig 81920 bytes align 0x3fff max_pnum 0x0
+    KEBAB UFS: kmem_alloc_contig -> 0x0 dma 0xf1...
+
+then a data abort before the contiguity check.  `CAP_64AS` (bit 24) is set in
+CAP, so the 32-bit DMA limit was not the problem: the alignment test failed
+because this kernel runs 4 KiB pages, so `kmem_alloc_contig()` only guarantees a
+16 KiB aligned *virtual* address while the physical address stays 4 KiB aligned.
+
+Two changes followed:
+
+* allocate `DMA_SIZE + 16 KiB` and slide the window up to the next 16 KiB
+  physical boundary (build 145);
+* drop the virtual-address part of the alignment check, since only the physical
+  address reaches the controller (build 146).
+
+Build 146 produced a black screen and the phone dropped into EDL/900E, i.e. a
+hard fault rather than a kernel panic.  Likely causes, to investigate next:
+
+1. the bootloader may leave the UFS SMMU/IOMMU enabled, so our physical DMA
+   addresses are not what the controller sees;
+2. the controller is already running (`HCE=1`, `HCS=1`) and is written to
+   without halting it first.
+
+The device needs a stock `boot_a` (or an MSM/QFIL flash) to come back.

@@ -45,10 +45,10 @@ index 19b4065..4f8203d 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..0dafb24
+index 0000000..2830aaf
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,929 @@
+@@ -0,0 +1,943 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -802,35 +802,49 @@ index 0000000..0dafb24
 +		return ENXIO;
 +	}
 +	ppnum_t max_pnum = (cap & CAP_64AS) ? 0 : (ppnum_t)atop_64(UINT32_MAX);
-+	printf("KEBAB UFS: kmem_alloc_contig %u bytes align 0x%x max_pnum 0x%x\n",
-+	    (unsigned int)DMA_SIZE, 0x3fff, (unsigned int)max_pnum);
-+	kern_return_t kebab_kr = kmem_alloc_contig(kernel_map, &su.dma, DMA_SIZE, 0x3fff, max_pnum, 0,
-+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
-+	printf("KEBAB UFS: kmem_alloc_contig -> 0x%x dma 0x%llx\n",
-+	    (unsigned int)kebab_kr, (unsigned long long)(kebab_kr == KERN_SUCCESS ? su.dma : 0));
++	/*
++	 * KEBAB: this kernel runs 4 KiB pages, so kmem_alloc_contig() only guaranties
++	 * 16 KiB alignment of the *virtual* address; the physical address stays
++	 * 4 KiB aligned.  UFS wants a 16 KiB aligned UTRD, so allocate one extra
++	 * 16 KiB and slide the usable window up to the next 16 KiB physical
++	 * boundary inside it.
++	 */
++	vm_offset_t dma_raw = 0;
++	printf("KEBAB UFS: kmem_alloc_contig %u bytes\n", (unsigned int)(DMA_SIZE + 0x4000));
++	kern_return_t kebab_kr = kmem_alloc_contig(kernel_map, &dma_raw, DMA_SIZE + 0x4000, 0xfff,
++	    max_pnum, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++	printf("KEBAB UFS: kmem_alloc_contig -> 0x%x raw 0x%llx\n",
++	    (unsigned int)kebab_kr, (unsigned long long)(kebab_kr == KERN_SUCCESS ? dma_raw : 0));
 +	if (kebab_kr != KERN_SUCCESS) {
 +		printf("KEBAB UFS: no contiguous DMA memory\n");
 +		return ENOMEM;
 +	}
-+	printf("KEBAB UFS: pmap_find_phys enter va 0x%llx\n",
-+	    (unsigned long long)su.dma);
-+	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)su.dma);
-+	printf("KEBAB UFS: pmap_find_phys -> pn 0x%x\n", (unsigned int)pn);
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)dma_raw);
 +	if (!pn) {
++		printf("KEBAB UFS: raw DMA page not found\n");
 +		return ENOMEM;
 +	}
-+	su.dma_pa = ptoa_64(pn);
-+	printf("KEBAB UFS: dma_pa 0x%llx va_align 0x%llx pa_align 0x%llx\n",
-+	    (unsigned long long)su.dma_pa,
-+	    (unsigned long long)(su.dma & 0x3fff),
-+	    (unsigned long long)(su.dma_pa & 0x3fff));
-+	if ((su.dma & 0x3fff) || (su.dma_pa & 0x3fff) ||
++	uint64_t dma_raw_pa = ptoa_64(pn);
++	uint64_t slide = (0x4000u - (dma_raw_pa & 0x3fffu)) & 0x3fffu;
++	su.dma = dma_raw + (vm_offset_t)slide;
++	su.dma_pa = dma_raw_pa + slide;
++	printf("KEBAB UFS: raw pa 0x%llx slide 0x%llx -> va 0x%llx pa 0x%llx\n",
++	    (unsigned long long)dma_raw_pa, (unsigned long long)slide,
++	    (unsigned long long)su.dma, (unsigned long long)su.dma_pa);
++	/*
++	 * KEBAB: only the *physical* address reaches the controller, and the kernel
++	 * virtual mapping of a 4 KiB page run is not 16 KiB aligned even when the
++	 * physical run is.  Check the physical side alone.
++	 */
++	if ((su.dma_pa & 0x3fff) ||
 +	    (!(cap & CAP_64AS) && su.dma_pa + DMA_SIZE - 1 > UINT32_MAX)) {
++		printf("KEBAB UFS: DMA alignment failed va 0x%llx pa 0x%llx\n",
++		    (unsigned long long)su.dma, (unsigned long long)su.dma_pa);
 +		return EINVAL;
 +	}
 +	/* kmem_alloc_contig wires contiguous pages; verify before publishing DMA. */
 +	printf("KEBAB UFS: verifying %u bytes of contiguity\n", (unsigned int)DMA_SIZE);
-+	for (vm_size_t off = 0; off < DMA_SIZE; off += 0x4000) {
++	for (vm_size_t off = 0; off < DMA_SIZE; off += 0x1000) {
 +		ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)(su.dma + off));
 +		if (!page || ptoa_64(page) != su.dma_pa + off) {
 +			printf("KEBAB UFS: noncontiguous DMA allocation at +0x%llx\n",
