@@ -2015,3 +2015,45 @@ State left behind: `board.toml` is back to `owned_memory_size = "0xC0000000"`
 (the configuration that boots), the driver keeps the takeover and command
 tracing, `dram_end = 0` so the allocation is unconstrained again, and
 `noBootLog169` should not be reflashed.
+
+Update (12-06c): the USB console lands on the same wall as UFS.
+
+The DWC3 CDC-ACM console from the sibling port is now in this tree
+(`bsd/dev/kebab_usb.c`, registered in `bsd/conf/files`, started from
+`bsd_init` behind `kebabusb=1`, and every `printf` line is mirrored into its log
+ring from `osfcn/kern/printf.c`).  Two things were needed to build it: the file
+must be staged by `export-patch.sh` (`git add -N`) or the work tree reset drops
+it, and `kdp_serial_panic_reenter()` (from the reference KDP patch) has to be
+neutralised.
+
+Behaviour on the device:
+
+* `noBootLog173`: `KEBAB: mark105` and `KEBAB: usb start` print, then nothing -
+  no `usb start returned`, and the host never sees a CDC-ACM port;
+* `noBootLog174` (which paints the log ring big and spins after the call):
+  the dump never appears either, so `kebab_usb_start()` does not return.
+
+`kebab_usb_start()` gated on the boot argument did print in 173, so the argument
+arrives; the driver then blocks inside its own bring-up - the register accesses
+to DWC3 (0x0a600000) or QSCRATCH (0x0a6f8800).
+
+That is consistent with UFS: this boot chain does not hand the kernel a powered
+and clocked peripheral.  The sibling port can restart DWC3 because its boot
+chain leaves it "powered, clocked, in device mode and halted"; ours does not.
+
+The shared dependency is now clear:
+
+    GCC clock controller + GDSC power domains
+        -> UFS cold start (host reset, PHY tables, link startup)
+        -> DWC3 init (controller reset, event buffer, endpoints)
+
+So the clock/power layer is the single piece that unlocks both peripherals, and
+it is also what the reference drivers spend most of their code on
+(`powerGdsc`, `enableBranch`, `forceRcgRoot` in Sm8250Ufs; the same helpers in
+the 8 Pro port).
+
+Booting stays usable: without `kebabusb=1` the kernel reaches the mount loop and
+stops there with the summary painted.
+
+Images: `noBootLog173`/`174` carry the USB code; `noBootLog168` is the last image
+whose UFS path reaches `takeover done` and then faults on the first doorbell.
