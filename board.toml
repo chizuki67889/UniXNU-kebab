@@ -139,6 +139,7 @@ kernel_args = [
   "keepsyms=1",
   "kt_fixed_zones=120",
   "kebabgcc=1",
+  "kebabring=1",
 ]
 
 # OnePlus ABL on kebab: header v2 / 4096-byte pages. "fastboot boot" is refused by

@@ -2149,3 +2149,37 @@ the UFS master, which has no documented register map in the material at hand.
 Images: `noBootLog179` (adopt path, ring then black), `noBootLog180` (ICE dump),
 `noBootLog181` (RCG update, stalls).  Safe fallbacks: `noBootLog168` or any image
 with `kebabgcc=0`.
+
+Update (12-06f, end of session): the helper-thread ring produced no output.
+
+`noBootLog183` builds the TUR in slot 0, starts a kernel thread whose only job
+is `ufs_wr(REG_UTRLDBR, 1)`, and from the main thread waits 20 ms and then dumps
+the apps-SMMU state (SCR0, SGFSR, SGFSYNR0/1, S2CR0) at 0x15000000 - the same
+diagnostic the reference driver calls its "level 13".  On the device not even
+`KEBAB RING: helper started` appears, so the SoC is gone before or during the
+first print, i.e. the stall is not a wedged helper thread but the interconnect
+itself.
+
+State at the end of 12-06:
+
+* power domain on (`gdsc 0xf822f000`), nine branches enabled, branch CLK_OFF
+  clear, ICE block entirely zero (no keyslot), both list bases installed,
+  `takeover done` reached, DMA inside real DRAM (`0x206d20000`), and the first
+  doorbell still faults the bus;
+* root forcing is not available: setting UPDATE never returns when the RCG
+  register is read back (`noBootLog181`);
+* USB CDC-ACM builds and starts but its bring-up blocks (no clock/power from this
+  boot chain) - `noBootLog173` shows `KEBAB: usb start` and nothing after it.
+
+Next avenues, in order of expected value:
+
+1. Get the boot chain to hand over a powered, clocked UFS block the way the
+   sibling port's does - that is a DarwinBoot/payload change, not a kernel one.
+2. Read the XPU/BCM permission registers for the UFS master; no register map is
+   available in the material at hand, so this needs the vendor kernel source.
+3. Move the port onto the working sibling repository (16 KiB pages, iOS 16.7.16),
+   where UFS, display and touch already work on this exact device.
+
+Recovery: the device falls into EDL after each ring attempt; hold power for 15 s,
+boot to FASTBOOT with vol-up + vol-down + power, then
+`fastboot flash boot_a <stock boot image>` or an MSM/QFIL restore.
