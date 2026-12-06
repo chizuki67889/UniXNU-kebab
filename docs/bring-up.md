@@ -2057,3 +2057,54 @@ stops there with the summary painted.
 
 Images: `noBootLog173`/`174` carry the USB code; `noBootLog168` is the last image
 whose UFS path reaches `takeover done` and then faults on the first doorbell.
+
+Update (12-06d): clock state measured, and un-gating the branches is not enough.
+
+`noBootLog177` read the GCC block (offsets from `gcc-kona.c` via
+`drivers/Sm8250Ufs/Sm8250Facts.h`):
+
+    KEBAB GCC: gdsc 0xf822f000        bit31=1 -> UFS PHY power domain is ON
+    KEBAB GCC: branch axi      0x00000221   bit0=1 enabled
+    KEBAB GCC: branch ahb      0x00000001
+    KEBAB GCC: branch unipro   0x00000221
+    ... all nine branches enabled
+    KEBAB GCC: root axi_rcg    0x80000000   bit31 -> ROOT OFF
+    KEBAB GCC: root ice_rcg    0x80000000
+    KEBAB GCC: root unipro_rcg 0x80000000
+    KEBAB GCC: root phy_aux_rcg 0x80000000
+
+So the power domain is on and the branches read enabled, but all four RCG roots
+are stopped.
+
+`noBootLog178` tried the full sequence (power, branches, then forcing each root
+through the `clk_rcg2` handshake).  The kernel stops at the first root write
+(`0x77024`) - no further output - so the RCG block cannot be touched from here.
+
+`noBootLog179` then followed the reference `adoptStage` exactly: keep the four
+DMA-relevant branches on by clearing the hardware gate bit (bit 1) and do not
+touch the roots.  That is the fix the reference documents - "the descriptor
+fetch can still wait on a gated clock and the doorbell then never completes" -
+and this port reproduces the measurement:
+
+    KEBAB GCC: keep axi       0x00000221 -> 0x00000201
+    KEBAB GCC: keep aggre_axi 0x00000001 -> 0x00000001
+    KEBAB GCC: keep unipro    0x00000221 -> 0x00000201
+    KEBAB GCC: keep ice_core  0x00000221 -> 0x00000201
+    KEBAB GCC: enable done
+    KEBAB UFS: takeover done
+    KEBAB UFS: ring tag 0 cdb 00 len 0
+    (black, EDL)
+
+The DMA buffer is real DRAM: `raw pa 0x206d20000` = 8.7 GiB, inside the
+3..15 GiB the kernel actually owns, so the target address exists.  With power
+on, the branches un-gated and both list bases installed, the first doorbell
+still faults the bus.
+
+What is left: the two access-control layers that a full cold start programs -
+
+* the UFS ICE block at 0x01d90000 (is a keyslot enabled for the LUN, and does
+  it constrain which memory the controller may touch?),
+* the XPU/NoC permissions of the UFS master (which DRAM ranges it may read).
+
+Both need register access to blocks this port has not mapped yet, and both are
+what the reference driver inspects before it touches a request list.

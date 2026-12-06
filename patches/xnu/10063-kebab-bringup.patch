@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..ecf7a8f
+index 0000000..b654bbf
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,1016 @@
+@@ -0,0 +1,1125 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -806,10 +806,119 @@ index 0000000..ecf7a8f
 +	.d_type       = D_DISK,
 +};
 +
++/*
++ * KEBAB: read-only view of the GCC block that feeds UFS.  Every value comes from
++ * the device's own vendor clock driver (see github.com/ye3912/unixnu-oneplus-8-pro,
++ * drivers/Sm8250Ufs/Sm8250Facts.h).  Nothing here writes: the point is to learn
++ * whether this boot chain leaves the UFS power domain and clocks on.
++ */
++/*
++ * KEBAB: keep the UFS branch clocks running for the controller's own DMA.
++ *
++ * The reference driver records the exact failure this port hits: "the
++ * bootloader leaves them enabled but hardware-gated (CBCR bit31 CLK_OFF); a
++ * register access wakes the slave, while the descriptor fetch can still wait on
++ * a gated clock and the doorbell then never completes".  Clearing the hardware
++ * gate bit (bit 1) holds each branch on.
++ *
++ * Deliberately no root forcing: writing the RCG registers stops this kernel at
++ * the first root (0x77024), and the reference adopt path does not touch them
++ * either.
++ */
++static int
++kebab_gcc_enable(void)
++{
++#define KEBAB_GCC_BASE 0x00100000ULL
++#define GDSC_OFF       0x77004
++#define GDSC_SW_COLLAPSE (1U << 0)
++#define GDSC_PWR_ON      (1U << 31)
++#define BR_ENABLE       (1U << 0)
++#define BR_HW_GATE      (1U << 1)
++	static const struct { uint32_t off; const char *name; } keep_on[] = {
++		{ 0x77010, "axi      " },
++		{ 0x770cc, "aggre_axi" },
++		{ 0x7705c, "unipro   " },
++		{ 0x77064, "ice_core " },
++	};
++	int enabled = 0;
++
++	if (!PE_parse_boot_argn("kebabgcc", &enabled, sizeof(enabled)) || enabled == 0) {
++		printf("KEBAB GCC: enable skipped (kebabgcc=0)\n");
++		return 0;
++	}
++	uintptr_t gcc = ml_io_map((vm_offset_t)KEBAB_GCC_BASE, 0x80000);
++	if (gcc == 0) {
++		printf("KEBAB GCC: cannot map\n");
++		return EIO;
++	}
++	volatile uint32_t *gdsc = (volatile uint32_t *)(gcc + GDSC_OFF);
++	printf("KEBAB GCC: gdsc before 0x%08x\n", *gdsc);
++	*gdsc = *gdsc & ~GDSC_SW_COLLAPSE;
++	for (int i = 0; i < 1000; i++) {
++		if (*gdsc & GDSC_PWR_ON) {
++			break;
++		}
++		delay(10);
++	}
++	printf("KEBAB GCC: gdsc after 0x%08x\n", *gdsc);
++
++	for (unsigned i = 0; i < sizeof(keep_on) / sizeof(keep_on[0]); i++) {
++		volatile uint32_t *r = (volatile uint32_t *)(gcc + keep_on[i].off);
++		uint32_t v = *r;
++		*r = (v | BR_ENABLE) & ~BR_HW_GATE;
++		printf("KEBAB GCC: keep %s 0x%08x -> 0x%08x\n", keep_on[i].name, v, *r);
++	}
++	printf("KEBAB GCC: enable done\n");
++#undef KEBAB_GCC_BASE
++	return 0;
++}
++
++static void
++kebab_gcc_probe(void)
++{
++#define KEBAB_GCC_BASE 0x00100000ULL
++	static const struct { uint32_t off; const char *name; } branches[] = {
++		{ 0x77000, "BCR      " },
++		{ 0x77010, "axi      " },
++		{ 0x77018, "ahb      " },
++		{ 0x7701c, "tx_sym0  " },
++		{ 0x77020, "rx_sym0  " },
++		{ 0x7705c, "unipro   " },
++		{ 0x77064, "ice_core " },
++		{ 0x7709c, "phy_aux  " },
++		{ 0x770b8, "rx_sym1  " },
++		{ 0x770cc, "aggre_axi" },
++	};
++	static const struct { uint32_t off; const char *name; } roots[] = {
++		{ 0x77024, "axi_rcg    " },
++		{ 0x7706c, "ice_rcg    " },
++		{ 0x77084, "unipro_rcg " },
++		{ 0x770a0, "phy_aux_rcg" },
++	};
++	uintptr_t gcc = ml_io_map((vm_offset_t)KEBAB_GCC_BASE, 0x80000);
++	if (gcc == 0) {
++		printf("KEBAB GCC: cannot map\n");
++		return;
++	}
++	printf("KEBAB GCC: gdsc 0x%08x (bit0 collapse, bit31 pwr_on)\n",
++	    *(volatile uint32_t *)(gcc + 0x77004));
++	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
++		printf("KEBAB GCC: branch %s 0x%08x\n", branches[i].name,
++		    *(volatile uint32_t *)(gcc + branches[i].off));
++	}
++	for (unsigned i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
++		printf("KEBAB GCC: root %s 0x%08x\n", roots[i].name,
++		    *(volatile uint32_t *)(gcc + roots[i].off));
++	}
++#undef KEBAB_GCC_BASE
++}
++
 +static int
 +kebab_ufs_init(void)
 +{
 +	printf("KEBAB UFS: init enter\n");
++	kebab_gcc_probe();
++	kebab_gcc_enable();
 +	kebab_ufs_mark(0, 0xFFFF8000u);
 +	{
 +		extern uint64_t gDramBase, gDramSize;
@@ -2811,7 +2920,7 @@ index 0000000..d0f9aec
 +
 +#endif /* KEBAB */
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index bb558ee..3a46b0c 100644
+index bb558ee..caf86e2 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -203,6 +203,35 @@
@@ -3080,7 +3189,7 @@ index bb558ee..3a46b0c 100644
  
  	/* Fixup memorystatus fields of the kernel process (only for logging purposes) */
  	kernproc->p_memstat_state |= P_MEMSTAT_INTERNAL;
-@@ -798,12 +868,41 @@ bsd_init(void)
+@@ -798,12 +868,28 @@ bsd_init(void)
  
  	bsd_init_kprintf("calling sysctl_mib_init\n");
  	sysctl_mib_init();
@@ -3106,24 +3215,11 @@ index bb558ee..3a46b0c 100644
 +		printf("KEBAB: usb start\n");
 +		kebab_usb_start();
 +		printf("KEBAB: usb start returned\n");
-+		{
-+			/*
-+			 * KEBAB: the driver's own messages scroll off the panel, and the USB
-+			 * console only streams once the port is live.  Paint the ring big and
-+			 * stop here so one photograph carries the whole init transcript.
-+			 */
-+			extern void kebab_log_dump_top(void);
-+			delay(2000000);
-+			kebab_log_dump_top();
-+			for (;;) {
-+				delay(1000000);
-+			}
-+		}
 +	}
  #endif
  
  	/*
-@@ -814,82 +913,89 @@ bsd_init(void)
+@@ -814,82 +900,89 @@ bsd_init(void)
  #include <loop.h>
  #if NLOOP > 0
  	bsd_init_kprintf("calling loopattach\n");
@@ -3247,7 +3343,7 @@ index bb558ee..3a46b0c 100644
  		}
  		rootdevice[0] = '\0';
  #if CONFIG_NETBOOT
-@@ -908,7 +1014,9 @@ bsd_init(void)
+@@ -908,7 +1001,9 @@ bsd_init(void)
  		printf("cannot mount root, errno = %d\n", err);
  	}
  
@@ -3257,7 +3353,7 @@ index bb558ee..3a46b0c 100644
  
  	mountlist.tqh_first->mnt_flag |= MNT_ROOTFS;
  
-@@ -1103,21 +1211,55 @@ bsdinit_task(void)
+@@ -1103,21 +1198,55 @@ bsdinit_task(void)
  kern_return_t
  bsd_autoconf(void)
  {
@@ -3316,7 +3412,7 @@ index bb558ee..3a46b0c 100644
  }
  
  
-@@ -1129,7 +1271,9 @@ setconf(void)
+@@ -1129,7 +1258,9 @@ setconf(void)
  	u_int32_t       flags;
  	kern_return_t   err;
  
