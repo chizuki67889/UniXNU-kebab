@@ -2108,3 +2108,44 @@ What is left: the two access-control layers that a full cold start programs -
 
 Both need register access to blocks this port has not mapped yet, and both are
 what the reference driver inspects before it touches a request list.
+
+Update (12-06e): ICE ruled out, RCG update handshake stalls, branch clocks do
+report running.
+
+`noBootLog180` dumped the UFS ICE block (0x01d90000, 32 words): every register
+reads 0x00000000, so no keyslot is armed and inline crypto cannot be what
+rejects the DMA.
+
+The same build instrumented the root forcing.  Writing ROOT_EN stores and reads
+back correctly:
+
+    KEBAB GCC: root 0x77024 read 0x80000000
+    KEBAB GCC: root 0x77024 wrote 0x80000002, now 0x80000002
+    KEBAB GCC: root 0x77024 still-off (0x80000002)
+
+`noBootLog181` added the full `clk_rcg2` handshake (CFG, ROOT_EN, UPDATE, wait
+for UPDATE to clear, release ROOT_EN).  With CFG reading 0x00010103 the sequence
+reaches
+
+    KEBAB GCC: root 0x77024 cmd 0x80000000 cfg 0x00010103
+    KEBAB GCC: root 0x77024 root_en cmd 0x80000002
+    KEBAB GCC: root 0x77024 update cmd 0x80000003
+
+and then the kernel stops: reading the RCG register after UPDATE is raised never
+returns.  Root forcing is therefore not usable from this boot state, and the
+same stall explains the silent stop in `noBootLog178`.
+
+Useful correction: the branch registers read 0x00000221, i.e. bit 31 (CLK_OFF)
+is clear, so the branches are not hardware-gated and are delivering whatever
+their root produces.  Those roots read ROOT_OFF, but the reference port's adopt
+path - the one that works - does not touch them either, and never reports a
+stall there.
+
+Where that leaves the port: power on, ICE off, both list bases installed, DMA in
+real DRAM at 0x206d20000, branch clocks ungated, and the first doorbell still
+faults the bus.  The one layer not yet inspected is the XPU/NoC permission of
+the UFS master, which has no documented register map in the material at hand.
+
+Images: `noBootLog179` (adopt path, ring then black), `noBootLog180` (ICE dump),
+`noBootLog181` (RCG update, stalls).  Safe fallbacks: `noBootLog168` or any image
+with `kebabgcc=0`.

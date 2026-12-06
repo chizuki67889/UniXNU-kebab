@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..b654bbf
+index 0000000..4c98add
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,1125 @@
+@@ -0,0 +1,1194 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -825,6 +825,28 @@ index 0000000..b654bbf
 + * the first root (0x77024), and the reference adopt path does not touch them
 + * either.
 + */
++/*
++ * KEBAB: read-only look at the UFS inline-crypto block.  If a keyslot is armed
++ * for the LUN, the controller's own DMA rules may be different from a plain
++ * block device, which would explain a bus fault on the very first descriptor
++ * fetch even though power, branches and the list bases are correct.
++ */
++static void
++kebab_ice_probe(void)
++{
++#define KEBAB_ICE_BASE 0x01d90000ULL
++	uintptr_t ice = ml_io_map((vm_offset_t)KEBAB_ICE_BASE, 0x8000);
++	if (ice == 0) {
++		printf("KEBAB ICE: cannot map\n");
++		return;
++	}
++	for (unsigned i = 0; i < 32; i++) {
++		printf("KEBAB ICE: %02x 0x%08x\n", i * 4,
++		    *(volatile uint32_t *)(ice + i * 4));
++	}
++#undef KEBAB_ICE_BASE
++}
++
 +static int
 +kebab_gcc_enable(void)
 +{
@@ -869,6 +891,52 @@ index 0000000..b654bbf
 +		printf("KEBAB GCC: keep %s 0x%08x -> 0x%08x\n", keep_on[i].name, v, *r);
 +	}
 +	printf("KEBAB GCC: enable done\n");
++
++	/*
++	 * The roots are stopped here (0x80000000 = ROOT_OFF) and setting ROOT_EN
++	 * alone leaves them stopped: clk_rcg2 only applies a new configuration when
++	 * the UPDATE handshake runs.  Follow __clk_rcg2_configure/update_config:
++	 * write CFG (with HW_CLK_CTRL), raise UPDATE, wait for it to clear, then
++	 * release ROOT_EN and re-check.
++	 */
++	{
++		static const uint32_t roots[] = { 0x77024, 0x7706c, 0x77084, 0x770a0 };
++		for (unsigned i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
++			volatile uint32_t *cmd = (volatile uint32_t *)(gcc + roots[i]);
++			volatile uint32_t *cfg = (volatile uint32_t *)(gcc + roots[i] + 4);
++
++			uint32_t c = *cmd, f = *cfg;
++			printf("KEBAB GCC: root 0x%05x cmd 0x%08x cfg 0x%08x\n", roots[i], c, f);
++
++			if ((f & (1u << 20)) == 0) {            /* CFG_HW_CLK_CTRL */
++				*cfg = f | (1u << 20);
++				printf("KEBAB GCC: root 0x%05x cfg -> 0x%08x\n", roots[i], *cfg);
++			}
++			*cmd = *cmd | (1u << 1);                /* ROOT_EN */
++			printf("KEBAB GCC: root 0x%05x root_en cmd 0x%08x\n", roots[i], *cmd);
++			*cmd = *cmd | (1u << 0);                /* UPDATE */
++			printf("KEBAB GCC: root 0x%05x update cmd 0x%08x\n", roots[i], *cmd);
++
++			int settled = 0;
++			for (int n = 0; n < 200; n++) {
++				if ((*cmd & (1u << 0)) == 0) {      /* UPDATE done */
++					settled = 1;
++					break;
++				}
++				delay(1);
++			}
++			uint32_t after = *cmd;
++			*cmd = after & ~(1u << 1);              /* release ROOT_EN */
++			delay(10);
++			int running = (*cmd & (1u << 31)) == 0;
++			if (!running) {
++				*cmd = after;                   /* put ROOT_EN back */
++			}
++			printf("KEBAB GCC: root 0x%05x update %s, %s (cmd 0x%08x)\n",
++			    roots[i], settled ? "done" : "TIMEOUT",
++			    running ? "RUNNING" : "still-off", *cmd);
++		}
++	}
 +#undef KEBAB_GCC_BASE
 +	return 0;
 +}
@@ -919,6 +987,7 @@ index 0000000..b654bbf
 +	printf("KEBAB UFS: init enter\n");
 +	kebab_gcc_probe();
 +	kebab_gcc_enable();
++	kebab_ice_probe();
 +	kebab_ufs_mark(0, 0xFFFF8000u);
 +	{
 +		extern uint64_t gDramBase, gDramSize;
