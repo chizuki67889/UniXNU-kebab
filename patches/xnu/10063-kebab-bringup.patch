@@ -45,10 +45,10 @@ index 19b4065..4f8203d 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..c698824
+index 0000000..4aeae5f
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,997 @@
+@@ -0,0 +1,970 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -92,6 +92,10 @@ index 0000000..c698824
 +#include <vm/vm_kern.h>
 +#include <pexpert/pexpert.h>
 +#include <pexpert/device_tree.h>
++
++/* Reserved by arm_init() before the low window fills up. */
++vm_offset_t kebab_ufs_cmd_va = 0;
++uint64_t kebab_ufs_cmd_pa = 0;
 +#include <libkern/libkern.h>
 +
 +extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
@@ -289,14 +293,11 @@ index 0000000..c698824
 +static int
 +ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 +{
-+	vm_offset_t cmd_base = su.low ? su.low : (su.dma + DMA_UTRL);
-+	uint64_t cmd_base_pa = su.low ? su.low_pa : (su.dma_pa + DMA_UTRL);
 +	struct utrd *utrd = su.utrl ? (struct utrd *)su.utrl
-+	    : (struct utrd *)cmd_base;
-+	struct ucd *ucd = su.low ? (struct ucd *)(su.low + 0x1000)
-+	    : (struct ucd *)(su.dma + DMA_UCD);
-+	uint64_t ucd_pa = su.low ? (su.low_pa + 0x1000) : (su.dma_pa + DMA_UCD);
-+	uint64_t bounce_pa = su.low ? (su.low_pa + 0x2000) : (su.dma_pa + DMA_BOUNCE);
++	    : (struct utrd *)(su.dma + DMA_UTRL);
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
++	uint64_t bounce_pa = su.dma_pa + DMA_BOUNCE;
 +
 +	if (su.failed) {
 +		return EIO;
@@ -421,7 +422,7 @@ index 0000000..c698824
 +	if (error) {
 +		return error;
 +	}
-+	const uint8_t *b = (const uint8_t *)(su.low ? (su.low + 0x2000) : (su.dma + DMA_BOUNCE));
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
 +	uint32_t last = ufs_be32(b), block_size = ufs_be32(b + 4);
 +	if (last == UINT32_MAX || last < 2 || block_size != UFS_BLOCK) {
 +		printf("KEBAB UFS: unsupported capacity: last LBA 0x%x block size %u\n", last, block_size);
@@ -450,7 +451,7 @@ index 0000000..c698824
 +static int
 +ufs_find_partition(const char *want)
 +{
-+	const uint8_t *b = (const uint8_t *)(su.low ? (su.low + 0x2000) : (su.dma + DMA_BOUNCE));
++	const uint8_t *b = (const uint8_t *)(su.dma + DMA_BOUNCE);
 +	int error = ufs_read_blocks(1, 1);
 +	if (error) {
 +		return error;
@@ -516,46 +517,45 @@ index 0000000..c698824
 +ufs_take_over_host(void)
 +{
 +	uint32_t hce = ufs_rd(REG_HCE), hcs = ufs_rd(REG_HCS);
++	uint32_t utrlba = ufs_rd(REG_UTRLBA), utrlbau = ufs_rd(REG_UTRLBAU);
++	uint64_t list_pa = (uint64_t)utrlba | ((uint64_t)utrlbau << 32);
++
++	printf("KEBAB UFS: adopt HCE 0x%x HCS 0x%x IS 0x%x UTRLDBR 0x%x list 0x%llx\n",
++	    hce, hcs, ufs_rd(REG_IS), ufs_rd(REG_UTRLDBR), (unsigned long long)list_pa);
 +	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
-+		printf("KEBAB UFS: host not ready (hce 0x%x hcs 0x%x)\n", hce, hcs);
++		printf("KEBAB UFS: host not ready\n");
++		return ENXIO;
++	}
++	if (list_pa == 0) {
++		printf("KEBAB UFS: host has no request list\n");
 +		return ENXIO;
 +	}
 +	if (ufs_rd(REG_UTRLDBR) || ufs_rd(REG_UTMRLDBR)) {
 +		printf("KEBAB UFS: requests outstanding from the bootloader\n");
 +		return EBUSY;
 +	}
-+	if (ufs_rd(REG_IS) & IS_FATAL) {
-+		printf("KEBAB UFS: firmware left a fatal error: IS 0x%x\n", ufs_rd(REG_IS));
-+		return EIO;
++
++	uintptr_t mapped = ml_io_map((vm_offset_t)list_pa, 32 * 1024);
++	printf("KEBAB UFS: adopt list mapped at 0x%lx\n", (unsigned long)mapped);
++	if (mapped == 0) {
++		return ENOMEM;
 +	}
-+	ufs_wr(REG_IE, 0);                      /* polled operation */
-+	ufs_wr(REG_UTRIACR, 0);                 /* no interrupt aggregation */
-+	ufs_wr(REG_IS, ufs_rd(REG_IS));
-+	ufs_wr(REG_UTRLRSR, 0);
-+	ufs_wr(REG_UTMRLRSR, 0);                /* no task management in this driver */
-+	if (ufs_wait_reg(REG_UTRLRSR, 1, 0) || ufs_wait_reg(REG_UTMRLRSR, 1, 0) ||
-+	    ufs_rd(REG_UTRLDBR) || ufs_rd(REG_UTMRLDBR)) {
-+		printf("KEBAB UFS: could not stop firmware request lists\n");
-+		return EBUSY;
++	su.utrl = (void *)mapped;
++	su.utrl_pa = list_pa;
++
++	/*
++	 * Report the firmware's own slot 0: if it still names a UCD, that UCD sits
++	 * in memory the UFS master is allowed to touch, which is what a hand-built
++	 * buffer apparently is not.
++	 */
++	{
++		volatile uint32_t *slot = (volatile uint32_t *)mapped;
++		uint64_t ucd = (uint64_t)slot[4] | ((uint64_t)slot[5] << 32);
++		printf("KEBAB UFS: slot0 dw0 0x%x dw2 0x%x ucd 0x%llx prdt 0x%x\n",
++		    slot[0], slot[2], (unsigned long long)ucd, slot[7]);
 +	}
-+	uint64_t list = su.low_pa ? su.low_pa : (su.dma_pa + DMA_UTRL);
-+	dma_sync(DMA_UTRL, 1024, true);          /* all 32 possible slots start empty */
-+	ufs_wr(REG_UTRLBA, (uint32_t)list);
-+	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
-+	/* Never ring a doorbell unless the host uses our list. */
-+	if (ufs_rd(REG_UTRLBA) != (uint32_t)list || ufs_rd(REG_UTRLBAU) != (uint32_t)(list >> 32)) {
-+		printf("KEBAB UFS: host did not take our request list\n");
-+		return EIO;
-+	}
-+	ufs_wr(REG_UTRLRSR, 1);
-+	if (ufs_wait_reg(REG_UTRLRSR, 1, 1) ||
-+	    ufs_wait_reg(REG_HCS, HCS_UTRLRDY, HCS_UTRLRDY)) {
-+		printf("KEBAB UFS: transfer list did not start\n");
-+		ufs_wr(REG_UTRLRSR, 0);
-+		return EIO;
-+	}
-+	printf("KEBAB UFS: takeover done, list 0x%llx\n", (unsigned long long)list);
-+	return 0;
++	printf("KEBAB UFS: adopt ready (commands disabled for this probe)\n");
++	return ENOTSUP;
 +}
 +
 +static int
@@ -616,7 +616,7 @@ index 0000000..c698824
 +		uint32_t skip = (uint32_t)(pos % UFS_BLOCK);
 +		uint32_t want = MIN(count - done, BOUNCE_SIZE - skip);
 +		uint32_t blocks = (skip + want + UFS_BLOCK - 1) / UFS_BLOCK;
-+		void *bounce = (void *)(su.low ? (su.low + 0x2000) : (su.dma + DMA_BOUNCE));
++		void *bounce = (void *)(su.dma + DMA_BOUNCE);
 +		if (rd) {
 +			error = ufs_read_blocks(su.first_block + lba, blocks);
 +			if (!error) {
@@ -845,30 +845,6 @@ index 0000000..c698824
 +		printf("KEBAB UFS: no contiguous DMA memory\n");
 +		return ENOMEM;
 +	}
-+	/*
-+	 * KEBAB: only the command block has to be reachable for a TUR.  Eight KiB is
-+	 * far easier to place below 4 GiB than the 96 KiB data window, so the UTRD and
-+	 * UCD live in their own low allocation and only the bounce buffer may sit
-+	 * high.
-+	 */
-+	{
-+		vm_offset_t low = 0;
-+		kern_return_t low_kr = kmem_alloc_contig(kernel_map, &low, 0x4000, 0xfff,
-+		    (ppnum_t)atop_64(0x100000000ULL), 0,
-+		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
-+		printf("KEBAB UFS: low command block -> 0x%x at 0x%llx\n",
-+		    (unsigned int)low_kr, (unsigned long long)low);
-+		if (low_kr == KERN_SUCCESS) {
-+			ppnum_t low_pn = pmap_find_phys(kernel_pmap, (addr64_t)low);
-+			if (low_pn) {
-+				su.low = low;
-+				su.low_pa = ptoa_64(low_pn);
-+				printf("KEBAB UFS: low command block pa 0x%llx\n",
-+				    (unsigned long long)su.low_pa);
-+			}
-+		}
-+	}
-+
 +	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)dma_raw);
 +	if (!pn) {
 +		printf("KEBAB UFS: raw DMA page not found\n");
@@ -886,9 +862,6 @@ index 0000000..c698824
 +	 * virtual mapping of a 4 KiB page run is not 16 KiB aligned even when the
 +	 * physical run is.  Check the physical side alone.
 +	 */
-+	if (su.low == 0) {
-+		printf("KEBAB UFS: no low command block, using the high DMA window\n");
-+	}
 +	if ((su.dma_pa & 0x3fff) ||
 +	    (!(cap & CAP_64AS) && su.dma_pa + DMA_SIZE - 1 > UINT32_MAX)) {
 +		printf("KEBAB UFS: DMA alignment failed va 0x%llx pa 0x%llx\n",
@@ -2098,7 +2071,7 @@ index c66add1..7a30b7f 100644
  INCFLAGS	= $(INCFLAGS_LOCAL) $(INCFLAGS_GEN) $(INCFLAGS_IMPORT) $(INCFLAGS_EXTERN) $(INCFLAGS_MAKEFILE) $(INCFLAGS_SDK) $(INCFLAGS_PLATFORM)
  
 diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
-index 8fe43b6..99a1215 100644
+index 8fe43b6..4bcda5f 100644
 --- a/osfmk/arm/arm_init.c
 +++ b/osfmk/arm/arm_init.c
 @@ -341,11 +341,351 @@ arm_setup_pre_sign(void)
@@ -2568,16 +2541,17 @@ index 8fe43b6..99a1215 100644
  
  	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
  		xmaxmem = (uint64_t) maxmem * (1024 * 1024);
-@@ -520,6 +888,8 @@ arm_init(
+@@ -520,6 +888,9 @@ arm_init(
  #endif  /* __ARM_PAN_AVAILABLE__ */
  
  	arm_vm_init(xmaxmem, args);
 +	kebab_bars(25);
 +	kebab_digit(10);
++
  
  	if (debug_boot_arg) {
  		patch_low_glo();
-@@ -527,14 +897,19 @@ arm_init(
+@@ -527,14 +898,19 @@ arm_init(
  
  #if __arm64__ && WITH_CLASSIC_S2R
  	sleep_token_buffer_init();
@@ -2597,7 +2571,7 @@ index 8fe43b6..99a1215 100644
  
  	serialmode = 0;
  	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
-@@ -574,10 +949,36 @@ arm_init(
+@@ -574,10 +950,36 @@ arm_init(
  		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
  		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
  	}
@@ -2634,7 +2608,7 @@ index 8fe43b6..99a1215 100644
  
  #if __arm64__
  #if DEBUG
-@@ -586,8 +987,10 @@ arm_init(
+@@ -586,8 +988,10 @@ arm_init(
  #endif
  
  	cpu_machine_idle_init(TRUE);
@@ -2645,7 +2619,7 @@ index 8fe43b6..99a1215 100644
  
  #if __arm64__
  	extern bool cpu_config_correct;
-@@ -596,6 +999,7 @@ arm_init(
+@@ -596,6 +1000,7 @@ arm_init(
  	}
  
  	ml_map_cpu_pio();
@@ -2653,11 +2627,12 @@ index 8fe43b6..99a1215 100644
  
  #if APPLE_ARM64_ARCH_FAMILY
  	configure_late_apple_regs(true);
-@@ -604,14 +1008,17 @@ arm_init(
+@@ -604,14 +1009,18 @@ arm_init(
  #endif
  
  	cpu_timebase_init(TRUE);
 +	kebab_digit(20);
++
  
  #if KPERF
  	/* kptimer_curcpu_up() must be called after cpu_timebase_init */
@@ -2673,15 +2648,15 @@ index 8fe43b6..99a1215 100644
  
  
  #if HIBERNATION
-@@ -640,6 +1047,7 @@ arm_init(
+@@ -640,6 +1049,7 @@ arm_init(
  
  	gDramBase = *dram_base;
  	gDramSize = *dram_size;
-+	kebab_digit(27);
++	kebab_digit(28);
  
  	/*
  	 * Initialize the stack protector for all future calls
-@@ -653,6 +1061,7 @@ arm_init(
+@@ -653,6 +1063,7 @@ arm_init(
  	 * against string vulnerabilities
  	 */
  	__stack_chk_guard &= ~(0xFFULL << 8);
@@ -3886,10 +3861,10 @@ index aeac9d3..d5661e2 100644
  
  		va_end(ap);
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
-index 0a9f261..1d40784 100644
+index 0a9f261..ab75427 100644
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
-@@ -429,11 +429,13 @@ kernel_bootstrap(void)
+@@ -429,11 +429,14 @@ kernel_bootstrap(void)
  	code_signing_config_t cs_config;
  
  	printf("%s\n", version); /* log kernel version */
@@ -3900,10 +3875,11 @@ index 0a9f261..1d40784 100644
  	kernel_bootstrap_log("vm_mem_bootstrap");
  	vm_mem_bootstrap();
 +	{ extern void kebab_digit(unsigned int); kebab_digit(31); }
++
  
  	machine_info.memory_size = (uint32_t)mem_size;
  #if XNU_TARGET_OS_OSX
-@@ -450,6 +452,7 @@ kernel_bootstrap(void)
+@@ -450,6 +453,7 @@ kernel_bootstrap(void)
  	atm_init();
  #endif
  	kernel_startup_initialize_upto(STARTUP_SUB_OSLOG);
@@ -3911,7 +3887,7 @@ index 0a9f261..1d40784 100644
  
  #if CONFIG_UBSAN_MINIMAL
  	kernel_bootstrap_log("UBSan minimal runtime init");
-@@ -478,19 +481,24 @@ kernel_bootstrap(void)
+@@ -478,19 +482,24 @@ kernel_bootstrap(void)
  
  	kernel_bootstrap_log("console_init");
  	console_init();
@@ -3936,7 +3912,7 @@ index 0a9f261..1d40784 100644
  
  	/*
  	 * As soon as the virtual memory system is up, we record
-@@ -498,18 +506,22 @@ kernel_bootstrap(void)
+@@ -498,18 +507,22 @@ kernel_bootstrap(void)
  	 */
  	kernel_bootstrap_log("PMAP_ACTIVATE_KERNEL");
  	PMAP_ACTIVATE_KERNEL(master_cpu);
@@ -3959,7 +3935,7 @@ index 0a9f261..1d40784 100644
  
  	/*
  	 *	Initialize the IPC, task, and thread subsystems.
-@@ -526,6 +538,7 @@ kernel_bootstrap(void)
+@@ -526,6 +539,7 @@ kernel_bootstrap(void)
  
  	kernel_bootstrap_log("code_signing_init");
  	code_signing_init();
@@ -3967,7 +3943,7 @@ index 0a9f261..1d40784 100644
  	code_signing_configuration(NULL, &cs_config);
  #if XNU_TARGET_OS_OSX && (DEVELOPMENT || DEBUG)
  	if (cs_config & CS_CONFIG_GET_OUT_OF_MY_WAY) {
-@@ -535,18 +548,23 @@ kernel_bootstrap(void)
+@@ -535,18 +549,23 @@ kernel_bootstrap(void)
  
  	kernel_bootstrap_log("task_init");
  	task_init();
@@ -3991,7 +3967,7 @@ index 0a9f261..1d40784 100644
  
  	kernel_bootstrap_log("mach_init_activity_id");
  	mach_init_activity_id();
-@@ -557,6 +575,7 @@ kernel_bootstrap(void)
+@@ -557,6 +576,7 @@ kernel_bootstrap(void)
  	/* initialize exceptions */
  	kernel_bootstrap_log("exception_init");
  	exception_init();
@@ -3999,7 +3975,7 @@ index 0a9f261..1d40784 100644
  
  #if CONFIG_SCHED_SFI
  	kernel_bootstrap_log("sfi_init");
-@@ -569,6 +588,7 @@ kernel_bootstrap(void)
+@@ -569,6 +589,7 @@ kernel_bootstrap(void)
  
  	kernel_bootstrap_log("kernel_thread_create");
  	result = kernel_thread_create((thread_continue_t)kernel_bootstrap_thread, NULL, MAXPRI_KERNEL, &thread);
@@ -4007,7 +3983,7 @@ index 0a9f261..1d40784 100644
  
  	if (result != KERN_SUCCESS) {
  		panic("kernel_bootstrap: result = %08X", result);
-@@ -583,6 +603,7 @@ kernel_bootstrap(void)
+@@ -583,6 +604,7 @@ kernel_bootstrap(void)
  
  	kernel_bootstrap_log("load_context - done");
  	load_context(thread);
@@ -4015,7 +3991,7 @@ index 0a9f261..1d40784 100644
  	/*NOTREACHED*/
  }
  
-@@ -600,6 +621,7 @@ static void
+@@ -600,6 +622,7 @@ static void
  kernel_bootstrap_thread(void)
  {
  	processor_t processor = current_processor();
@@ -4023,7 +3999,7 @@ index 0a9f261..1d40784 100644
  
  #if (DEVELOPMENT || DEBUG)
  	platform_stall_panic_or_spin(PLATFORM_STALL_XNU_LOCATION_KERNEL_BOOTSTRAP);
-@@ -610,6 +632,7 @@ kernel_bootstrap_thread(void)
+@@ -610,6 +633,7 @@ kernel_bootstrap_thread(void)
  	 * Create the idle processor thread.
  	 */
  	idle_thread_create(processor);
@@ -4031,7 +4007,7 @@ index 0a9f261..1d40784 100644
  
  	/*
  	 * N.B. Do not stick anything else
-@@ -619,6 +642,7 @@ kernel_bootstrap_thread(void)
+@@ -619,6 +643,7 @@ kernel_bootstrap_thread(void)
  	 */
  	kernel_bootstrap_thread_log("sched_startup");
  	sched_startup();
@@ -4039,7 +4015,7 @@ index 0a9f261..1d40784 100644
  
  	/*
  	 * Thread lifecycle maintenance (teardown, stack allocation)
-@@ -630,6 +654,7 @@ kernel_bootstrap_thread(void)
+@@ -630,6 +655,7 @@ kernel_bootstrap_thread(void)
  	 * Thread callout service.
  	 */
  	kernel_startup_initialize_upto(STARTUP_SUB_THREAD_CALL);
@@ -4047,7 +4023,7 @@ index 0a9f261..1d40784 100644
  
  	/*
  	 * Remain on current processor as
-@@ -643,6 +668,7 @@ kernel_bootstrap_thread(void)
+@@ -643,6 +669,7 @@ kernel_bootstrap_thread(void)
  	 */
  	kernel_bootstrap_thread_log("mapping_adjust");
  	mapping_adjust();
@@ -4055,7 +4031,7 @@ index 0a9f261..1d40784 100644
  
  	/*
  	 *	Create the clock service.
-@@ -677,6 +703,7 @@ kernel_bootstrap_thread(void)
+@@ -677,6 +704,7 @@ kernel_bootstrap_thread(void)
  #endif
  
  	kernel_startup_initialize_upto(STARTUP_SUB_SYSCTL);
@@ -4063,7 +4039,7 @@ index 0a9f261..1d40784 100644
  
  	/*
  	 * Initialize the globals used for permuting kernel
-@@ -694,6 +721,7 @@ kernel_bootstrap_thread(void)
+@@ -694,6 +722,7 @@ kernel_bootstrap_thread(void)
  #ifdef  IOKIT
  	kernel_bootstrap_log("PE_init_iokit");
  	PE_init_iokit();
@@ -4071,7 +4047,7 @@ index 0a9f261..1d40784 100644
  #endif
  
  	assert(ml_get_interrupts_enabled() == FALSE);
-@@ -714,16 +742,21 @@ kernel_bootstrap_thread(void)
+@@ -714,16 +743,21 @@ kernel_bootstrap_thread(void)
  	 * This will start displaying progress to the user, start as early as possible
  	 */
  	initialize_screen(NULL, kPEAcquireScreen);
@@ -4093,7 +4069,7 @@ index 0a9f261..1d40784 100644
  #if CONFIG_VNGUARD
  	kernel_bootstrap_log("vnguard_policy_init");
  	vnguard_policy_init();
-@@ -771,6 +804,7 @@ kernel_bootstrap_thread(void)
+@@ -771,6 +805,7 @@ kernel_bootstrap_thread(void)
  	 */
  	kernel_bootstrap_log("OSKextRemoveKextBootstrap");
  	OSKextRemoveKextBootstrap();
@@ -4101,7 +4077,7 @@ index 0a9f261..1d40784 100644
  
  #if SOCKETS
  	/*
-@@ -782,6 +816,7 @@ kernel_bootstrap_thread(void)
+@@ -782,6 +817,7 @@ kernel_bootstrap_thread(void)
  	/* No changes to kernel text and rodata beyond this point. */
  	kernel_bootstrap_log("machine_lockdown");
  	machine_lockdown();
@@ -4109,7 +4085,7 @@ index 0a9f261..1d40784 100644
  
  #ifdef CONFIG_XNUPOST
  	kern_return_t result = kernel_list_tests();
-@@ -795,6 +830,7 @@ kernel_bootstrap_thread(void)
+@@ -795,6 +831,7 @@ kernel_bootstrap_thread(void)
  #ifdef  IOKIT
  	kernel_bootstrap_log("PE_lockdown_iokit");
  	PE_lockdown_iokit();
@@ -4117,7 +4093,7 @@ index 0a9f261..1d40784 100644
  #endif
  	/*
  	 * max_cpus must be nailed down by the time PE_lockdown_iokit() finishes,
-@@ -804,7 +840,13 @@ kernel_bootstrap_thread(void)
+@@ -804,7 +841,13 @@ kernel_bootstrap_thread(void)
  
  
  #if KPERF
@@ -4132,7 +4108,7 @@ index 0a9f261..1d40784 100644
  #endif
  
  	/*
-@@ -812,6 +854,7 @@ kernel_bootstrap_thread(void)
+@@ -812,6 +855,7 @@ kernel_bootstrap_thread(void)
  	 */
  #ifdef  MACH_BSD
  	bsd_init();
@@ -4140,7 +4116,7 @@ index 0a9f261..1d40784 100644
  #endif
  
  
-@@ -821,6 +864,7 @@ kernel_bootstrap_thread(void)
+@@ -821,6 +865,7 @@ kernel_bootstrap_thread(void)
  	kdebug_free_early_buf();
  
  	serial_keyboard_init();         /* Start serial keyboard if wanted */

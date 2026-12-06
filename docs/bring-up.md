@@ -1933,3 +1933,41 @@ and readable:
 `KEBAB: root mount failed 3 times (errno 19), stopping here`.
 `noBootLog158` is the last image that reaches that state safely; `noBootLog159`
 (16 KiB low command block) black-screens and should not be reflashed.
+
+Update (12-06): the UFS hard faults are explained by where the request list lives.
+
+The four earlier failures (write while running, halt/restart, adopt the
+firmware's list with our UTRD, high DMA with the corrected CT bit) now have one
+cause.  Reading slot 0 of the list the firmware left behind
+(`REG_UTRLBA`) returns
+
+    slot0 dw0 0xafafafaf dw2 0xafafafaf ucd 0xafafafafafafafaf
+
+i.e. XNU's freed-memory poison.  DarwinBoot's transfer-list buffer was freed and
+reused by the kernel long before `bsd_init`, so:
+
+* the controller's own UTRLBA points at memory that no longer holds a request
+  list, and ringing that doorbell makes it fetch `0xafafafaf` as a UTRD - with
+  the CT bit set (task management) and a poison UCD address, which is exactly a
+  DMA to an unmapped address: external abort, SoC into EDL;
+* replacing the list (`UTRLBA <- our buffer`) while the host runs leaves the
+  controller with an inconsistent state;
+* halting first works (`HCE=0`, `HCS` reads back 0) but restarting does not
+  (`HCE=1` never sets `HCS.DP`), because halting also drops the link/PHY state
+  the firmware had set up.
+
+So the blocks are ordered, and none of them is the DMA address:
+
+1. the firmware's list is unusable (freed), so the driver must own the list, and
+2. the host cannot be restarted without re-initialising clocks and PHY.
+
+That is exactly why the working port for this device carries a cold-start
+driver (`drivers/Sm8250Ufs/NativeUfs.cpp` in github.com/ye3912/unixnu-oneplus-8-pro,
+and the `xnu-8796` series in github.com/GFander/UniXNU-kebab): their comment says
+the stock ShengUfs "assumes firmware brought the link up, which this boot chain
+does not".
+
+Next: implement the cold start for this board - power/GDSC, the UFS clock roots
+in GCC, the PHY tables, link startup - then re-run the takeover and TUR.  The
+probing aids stay in place: `noBootLog164` prints the slot-0 poison without
+submitting anything and is safe to flash.
