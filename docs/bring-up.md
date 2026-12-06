@@ -1971,3 +1971,47 @@ Next: implement the cold start for this board - power/GDSC, the UFS clock roots
 in GCC, the PHY tables, link startup - then re-run the takeover and TUR.  The
 probing aids stay in place: `noBootLog164` prints the slot-0 poison without
 submitting anything and is safe to flash.
+
+Update (12-06b): the takeover works; the first command does not, and the address
+range is not the reason.
+
+`noBootLog165` reached `KEBAB UFS: takeover done` - installing **both** list
+bases is what the host needs:
+
+    ufs_wr(REG_UTRLBA,  list_lo);   ufs_wr(REG_UTRLBAU,  list_hi);
+    ufs_wr(REG_UTMRLBA, tm_lo);     ufs_wr(REG_UTMRLBAU, tm_hi);   /* 0x70/0x74 */
+    ufs_wr(REG_UTRLRSR, 1);
+
+The task-management base had never been programmed before, so the earlier
+"program while running" attempt left the host without a valid UTMRBA.
+
+`noBootLog166` added per-command tracing and shows the failure precisely:
+
+    KEBAB UFS: takeover done
+    KEBAB UFS: ring tag 0 cdb 00 len 0      <- UTRD built, doorbell about to ring
+    (black, EDL)
+
+So the first doorbell is what kills the SoC, and the following attempts ruled
+out the address:
+
+* high window (8.4 GiB, `noBootLog163`): fault;
+* any-window with the DRAM clamp removed (`noBootLog168`): allocation failed,
+  `vm_page_find_contiguous(max=10, low=1572864)` finds nothing below 6 GiB;
+* 1 GiB owned window so that every byte of kernel memory is in [3 GiB, 4 GiB)
+  (`noBootLog169`): still black.
+
+`gDramBase` is 0xC0000000 and `/chosen` reports 3 GiB, but a 40 KiB allocation
+at 8.4 GiB succeeded and zeroed without faulting, so the real DRAM is larger and
+the `/chosen` numbers describe the payload window, not the memory the kernel
+runs in.
+
+Conclusion: the host cannot fetch a descriptor from memory this kernel
+allocated, at any address it can reach.  The remaining explanations are the
+access-control layers a cold start would program - XPU/permission for the UFS
+master, or the ICE/session state of the data path - and both need the cold-start
+sequence (clocks, PHY, link, ICE) that the working sibling port implements.
+
+State left behind: `board.toml` is back to `owned_memory_size = "0xC0000000"`
+(the configuration that boots), the driver keeps the takeover and command
+tracing, `dram_end = 0` so the allocation is unconstrained again, and
+`noBootLog169` should not be reflashed.
