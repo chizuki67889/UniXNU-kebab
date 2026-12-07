@@ -2371,3 +2371,48 @@ Next session, in order:
 3. With the interface known, vote the UFS clock resources on from firmware (the
    vendor kernel's clock driver does this through RPMh), then let XNU adopt a
    host whose roots are running - the state the working sibling port boots in.
+
+Update (12-07e): SMMU and GPLL0 measured; the RCG roots are the only anomaly
+left.
+
+Read-only inventory from `noBootLog200` (apps-SMMU 0x15000000) and
+`noBootLog201` (GCC 0x000..0x040):
+
+    KEBAB SMMU: idr0 0x490817e7 idr1 0x00000014  sgfsr 0x00000000
+    KEBAB SMMU: sid 0x0e0 smr 0x00000000 s2cr 0x00000000 (valid 0)
+    KEBAB SMMU: sid 0x4e0 smr 0x00000000 s2cr 0x00000000 (valid 0)
+    KEBAB SMMU: sid 0x080 smr 0x84002661 s2cr 0x80000039 (valid 1 type 1)
+    KEBAB SMMU: sid 0x060 smr 0x00000000 s2cr 0x802000ff (valid 0)
+
+    KEBAB GCC: gdsc 0xf822f000
+    KEBAB GCC: pll0[0x000] 0x01000034
+    KEBAB GCC: pll0[0x010] 0x00000005      (bit0 = lock detected)
+    KEBAB GCC: pll0[0x018] 0x00485699
+    KEBAB GCC: pll0[0x01c] 0x00002261
+
+Interpretation:
+
+* the two SIDs the upstream DTS gives the UFS node (0x0e0, 0x4e0) are **not
+  programmed** in the live SMMU, so the host is an unmatched stream: its DMA is
+  physical, and a fault there would be recorded - `sgfsr` is 0.  The SMMU is not
+  the reason the doorbell wedges the bus.
+* GPLL0 reports lock (status bit 0), so the PLL that feeds the AXI/ICE/UniPro
+  roots is running.
+
+With power (GDSC PWR_ON), nine ungated branches, a locked GPLL0, no ICE keyslot
+and no SMMU match, the only remaining anomaly is that the four UFS RCG roots
+stay in ROOT_OFF and the RCG `UPDATE` handshake never returns (the register read
+after UPDATE hangs the bus).  That is exactly the layer the task book flags as
+second priority: parent clocks / RPMh votes, and the RCG programming sequence
+itself.
+
+Next experiments, cheapest first:
+
+1. Read the CFG of each root and decode SRC_SEL/SRC_DIV against the parent map of
+   `gcc-sm8250.c`, then set a known-good parent (BI_TCXO for phy_aux, GPLL0 main
+   for axi/ice/unipro) *before* raising UPDATE.
+2. Only raise UPDATE after that, and use a single read with a pre-armed timer
+   rather than a polling loop, so a stalled read is distinguishable from a
+   timeout.
+3. If UPDATE still stalls, treat the RCG block as unusable from XNU and move the
+   clock programming into firmware, where the vendor UEFI/RPMh path exists.

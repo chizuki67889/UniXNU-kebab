@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..bf5cb09
+index 0000000..0f1da61
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,1636 @@
+@@ -0,0 +1,1693 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -1358,6 +1358,50 @@ index 0000000..bf5cb09
 +#undef KEBAB_FWLOG_SIZE
 +}
 +
++/*
++ * KEBAB: read-only apps-SMMU inventory for the UFS streams.
++ *
++ * Upstream sm8250.dtsi gives the UFS node
++ *   iommus = <&apps_smmu 0x0e0 0>, <&apps_smmu 0x4e0 0>;
++ * so the host may well be a *matched* stream that translates, in which case the
++ * physical address this driver programs is not an IOVA.  The reference driver
++ * for the 8 Pro claims the opposite (unmatched, physical DMA), so the live
++ * state decides: print SMR/S2CR for both stream IDs plus the global fault
++ * status.  Nothing is written.
++ */
++static void
++kebab_smmu_probe(void)
++{
++#define KEBAB_SMMU_BASE 0x15000000ULL
++#define KEBAB_SMMU_SIZE 0xd0000u
++	uintptr_t s = ml_io_map((vm_offset_t)KEBAB_SMMU_BASE, KEBAB_SMMU_SIZE);
++	if (s == 0) {
++		printf("KEBAB SMMU: cannot map\n");
++		return;
++	}
++	uint32_t scr0 = *(volatile uint32_t *)(s + 0x00);
++	uint32_t idr0 = *(volatile uint32_t *)(s + 0x20);
++	uint32_t idr1 = *(volatile uint32_t *)(s + 0x24);
++	uint32_t gfsr = *(volatile uint32_t *)(s + 0x48);
++	uint32_t gsyn0 = *(volatile uint32_t *)(s + 0x50);
++	uint32_t gsyn1 = *(volatile uint32_t *)(s + 0x54);
++
++	printf("KEBAB SMMU: scr0 0x%08x idr0 0x%08x idr1 0x%08x\n", scr0, idr0, idr1);
++	printf("KEBAB SMMU: sgfsr 0x%08x sgfSyn0 0x%08x sgfSyn1 0x%08x\n", gfsr, gsyn0, gsyn1);
++
++	static const uint32_t sid[] = { 0x0e0, 0x4e0, 0x080, 0x060 };
++	for (unsigned i = 0; i < sizeof(sid) / sizeof(sid[0]); i++) {
++		uint32_t smr = *(volatile uint32_t *)(s + 0x800 + 4 * sid[i]);
++		uint32_t s2cr = *(volatile uint32_t *)(s + 0xc00 + 4 * sid[i]);
++		printf("KEBAB SMMU: sid 0x%03x smr 0x%08x s2cr 0x%08x (valid %u type %u cb %u)\n",
++		    sid[i], smr, s2cr, (smr >> 31) & 1u, s2cr & 3u, (s2cr >> 12) & 0xfu);
++	}
++	printf("KEBAB SMMU: cbar0 0x%08x cbar1 0x%08x\n",
++	    *(volatile uint32_t *)(s + 0x34), *(volatile uint32_t *)(s + 0x38));
++#undef KEBAB_SMMU_BASE
++#undef KEBAB_SMMU_SIZE
++}
++
 +static void
 +kebab_gcc_probe(void)
 +{
@@ -1387,6 +1431,18 @@ index 0000000..bf5cb09
 +	}
 +	printf("KEBAB GCC: gdsc 0x%08x (bit0 collapse, bit31 pwr_on)\n",
 +	    *(volatile uint32_t *)(gcc + 0x77004));
++	/*
++	 * KEBAB: the four UFS RCG roots hang off BI_TCXO and GPLL0.  If those are not
++	 * running the roots cannot leave ROOT_OFF, and the RCG update handshake is
++	 * exactly what stalls this SoC.  Dump the PLL0 block and the CXO area first.
++	 */
++	for (unsigned off = 0x0000; off <= 0x0040; off += 4) {
++		printf("KEBAB GCC: pll0[0x%03x] 0x%08x\n", off,
++		    *(volatile uint32_t *)(gcc + off));
++	}
++	printf("KEBAB GCC: cxo 0x%08x 0x%08x 0x%08x\n",
++	    *(volatile uint32_t *)(gcc + 0x00c), *(volatile uint32_t *)(gcc + 0x010),
++	    *(volatile uint32_t *)(gcc + 0x014));
 +	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
 +		printf("KEBAB GCC: branch %s 0x%08x\n", branches[i].name,
 +		    *(volatile uint32_t *)(gcc + branches[i].off));
@@ -1403,6 +1459,7 @@ index 0000000..bf5cb09
 +{
 +	printf("KEBAB UFS: init enter\n");
 +	kebab_fwlog_dump();
++	kebab_smmu_probe();
 +	kebab_gcc_probe();
 +	{
 +		/*
