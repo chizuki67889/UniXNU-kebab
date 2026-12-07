@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..15118e1
+index 0000000..3c7990c
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,1482 @@
+@@ -0,0 +1,1606 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -1218,6 +1218,129 @@ index 0000000..15118e1
 +	return 0;
 +}
 +
++/*
++ * KEBAB: print the firmware log ring the UEFI stage kept in RAM.
++ *
++ * KebabFwLogDxe reserves 0xF44C0000 (64 pages) and marks it with 'KFLG'; the
++ * framebuffer serial library appends every byte it renders, so this is the DXE
++ * transcript - including whatever the vendor UFS driver said before XNU started.
++ */
++static void
++kebab_fwlog_dump(void)
++{
++#define KEBAB_FWLOG_PA   0xF44C0000ULL
++#define KEBAB_FWLOG_SIZE 0x40000u
++	int enabled = 0;
++	if (!PE_parse_boot_argn("kebabfwlog", &enabled, sizeof(enabled)) || enabled == 0) {
++		return;
++	}
++	uintptr_t log = ml_io_map((vm_offset_t)KEBAB_FWLOG_PA, KEBAB_FWLOG_SIZE);
++	if (log == 0) {
++		printf("KEBAB FWLOG: cannot map\n");
++		return;
++	}
++	volatile uint32_t *magic = (volatile uint32_t *)log;
++	volatile uint32_t *size = (volatile uint32_t *)(log + 4);
++	volatile uint64_t *head = (volatile uint64_t *)(log + 8);
++	uint8_t *data = (uint8_t *)(log + 16);
++
++	printf("KEBAB FWLOG: magic 0x%08x size 0x%x head 0x%llx\n",
++	    *magic, *size, (unsigned long long)*head);
++	if (*magic != 0x474C464Bu || *size == 0) {
++		printf("KEBAB FWLOG: no ring\n");
++		return;
++	}
++
++	uint64_t total = *head;
++	uint32_t data_size = *size;
++	uint64_t begin = (total > 2500) ? total - 2500 : 0;
++
++	/*
++	 * Two passes: the first bytes of the ring hold the earliest DXE output (where
++	 * the vendor UFS driver runs), and a keyword sweep finds anything storage
++	 * related anywhere in the 256 KiB ring - the tail is almost all NOTIFY lines.
++	 */
++	printf("KEBAB FWLOG: --- head ---\n");
++	{
++		char line[96];
++		unsigned int col = 0;
++		for (uint64_t i = 0; i < total && i < 2500; i++) {
++			char c = (char)data[i % data_size];
++			if (c == '\r') {
++				continue;
++			}
++			if (c == '\n' || col >= sizeof(line) - 1) {
++				line[col] = 0;
++				if (col) {
++					printf("FWH| %s\n", line);
++				}
++				col = 0;
++				continue;
++			}
++			line[col++] = c;
++		}
++		if (col) {
++			line[col] = 0;
++			printf("FWH| %s\n", line);
++		}
++	}
++
++	printf("KEBAB FWLOG: --- keywords ---\n");
++	{
++		char line[128];
++		unsigned int col = 0;
++		uint64_t pos = 0;
++		uint64_t print_from = (total > 60000) ? total - 60000 : 0;
++		for (uint64_t i = 0; i < total; i++) {
++			char c = (char)data[i % data_size];
++			if (c == '\r') {
++				continue;
++			}
++			if (c == '\n' || col >= sizeof(line) - 1) {
++				line[col] = 0;
++				if (col && i >= print_from) {
++					int hit = 0;
++					for (unsigned int k = 0; k + 3 < col; k++) {
++						char a = line[k], b = line[k + 1], d = line[k + 2];
++						if ((a == 'u' || a == 'U') && (b == 'f' || b == 'F') && (d == 's' || d == 'S')) {
++							hit = 1;
++						}
++						if ((a == 'a' || a == 'A') && b == 's' && d == 's') {
++							hit = 1;
++						}
++						if ((a == 'e' || a == 'E') && b == 'r' && d == 'r') {
++							hit = 1;
++						}
++						if ((a == 'f' || a == 'F') && b == 'a' && d == 'i') {
++							hit = 1;
++						}
++						if (a == 'K' || a == 'k') {
++							if (b == 'F' || b == 'f' || b == 'L' || b == 'l') {
++								hit = 1;
++							}
++						}
++						if (hit) {
++							break;
++						}
++					}
++					if (hit) {
++						printf("FWK| %s\n", line);
++					}
++				}
++				col = 0;
++				pos++;
++				continue;
++			}
++			line[col++] = c;
++		}
++		(void)pos;
++		(void)begin;
++	}
++	printf("KEBAB FWLOG: --- end ---\n");
++#undef KEBAB_FWLOG_PA
++#undef KEBAB_FWLOG_SIZE
++}
++
 +static void
 +kebab_gcc_probe(void)
 +{
@@ -1262,6 +1385,7 @@ index 0000000..15118e1
 +kebab_ufs_init(void)
 +{
 +	printf("KEBAB UFS: init enter\n");
++	kebab_fwlog_dump();
 +	kebab_gcc_probe();
 +	kebab_gcc_enable();
 +	kebab_ice_probe();

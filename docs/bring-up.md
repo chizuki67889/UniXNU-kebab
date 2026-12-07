@@ -2274,3 +2274,61 @@ What that leaves:
 Images: `noBootLog186`/`187` (firmware with UFSDxe), `noBootLog188` (BCR stall),
 `noBootLog189` (PHY stall).  Safe fallbacks: `noBootLog168`, or any image built
 with `kebabcold=0`.
+
+Update (12-07c): the firmware log now reaches the kernel, and it shows that the
+vendor UFS driver never runs.
+
+The `KebabFwLog` ring from the working port is integrated into this Mu-Silicium
+tree:
+
+* `Silicon/Silicium/SiliciumPkg/Include/KebabFwLog.h`
+* `Drivers/KebabFwLogDxe` (reserves 0xF44C0000, 64 pages, magic 'KFLG')
+* registered in `kebab.dsc` `[Components]` and `kebab.fdf` `[FV.FvMain]` before
+  `Include/DXE.inc`
+* `FrameBufferSerialPortLib.c` appends every rendered byte (the static
+  `KebabFwLogAppend` above)
+* the region is declared `Reserv` in `kebabPkg/Library/MemoryMapLib` as
+  "Kebab FwLog" - without that descriptor the DXE allocator clashes with the
+  range and the boot stops at "MMU Init"
+
+The kernel reads it back behind `kebabfwlog=1` (head of the ring plus a keyword
+sweep; `noBootLog192` printed only the tail, which is all `NOTIFY` lines).
+
+`noBootLog193` shows the firmware transcript:
+
+    FWK| [KFLG] reserved F44C0000 size 3FFF0, log starts here
+    FWH| Loading driver at ... SecurityStubDxe.efi
+    FWH| Loading driver at ... QcomPkgDxe.efi
+    FWH| PlatformPeiUpdateCallbackType7: Failed to get OCR speeds! Status = Aborted
+    FWH| [KebabRamDisk] entry, payload at 9FF00000
+    FWH| [KebabRamDisk] MBR: start 2048 sectors, 131072 size 0x6057440
+    FWH| [KebabRamDisk] block device installed: Success
+    FWH| Loading driver at ... SetupBrowser.efi
+    FWH| Error: Image at 0x0008B7B4C000 start failed: 00000000000001
+    FWK| Error: Image at 0x0008B7B4C000 start failed: 00000000000001
+
+Two facts follow:
+
+1. **No UFSDxe message appears at all** - not even its own banner.  The single
+   "start failed" line is the driver failing in its entry point, so the vendor
+   stack never configures clocks, PHY, ICE or the SMMU window.  Disabling it and
+   re-enabling it changes nothing else: ABL remains the only component that ever
+   brought UFS up.
+2. Our payload ramdisk path works (`KebabRamDisk` installs a block device and a
+   FAT filesystem), so the firmware's own storage plumbing is fine.
+
+That closes the firmware avenue as well: the vendor driver cannot initialise UFS
+on this board, and this kernel cannot start the stopped clock roots.
+
+Where the port stands:
+
+* kernel: reaches the mount loop, gracefully reports the missing root device;
+  UFS writes wedge the NoC on the first doorbell;
+* firmware: boots, keeps a readable log, installs a ramdisk, but UFS is only ever
+  initialised by ABL, whose XPU/clock state XNU cannot reuse;
+* observability is now good: `kebabfwlog=1` exports the DXE transcript.
+
+Remaining honest options: adopt the working sibling repository (validated UFS,
+display, touch on this device), or write a firmware UFS bring-up from the vendor
+kernel's clock/PHY program - the latter is what the reference port's own
+Mu-Silicium tree does, and it is not published.
