@@ -2229,3 +2229,48 @@ Options, in order of likelihood of success:
 
 Recovery after each ring test: hold power 15 s, vol-up + vol-down + power for
 FASTBOOT, then flash a stock `boot_a` or restore with MSM/QFIL.
+
+Update (12-07b): firmware takeover tried, kernel cold start tried, both stop on
+the same clock root.
+
+**Firmware.** `UFSDxe` was re-enabled in
+`Platforms/OnePlus/kebabPkg/Include/DXE.inc` (it had been disabled as
+"hangs/asserts") and the firmware rebuilt: the image grows by 24 KiB and the boot
+gets past DXE without an assert, but the kernel still faults on the first
+doorbell, so the vendor driver is failing quietly ("EnableUfsIOC = 1" and
+"UfsSmmuConfigForOtherBootDev = 1" are already set in the kebab configuration
+map).  No block device appears.
+
+**Kernel cold start.** `kebab_ufs_cold_start()` now implements the reference
+sequence with the PHY tables generated directly from
+`drivers/Sm8250Ufs/Sm8250Facts.h` (76 rate-A writes, 45 second-lane writes), and
+runs behind `kebabcold=1`:
+
+1. GDSC power on, nine branch clocks ungated -> both print and read back;
+2. BCR pulse (GCC 0x77000): **stalls the SoC** (`noBootLog188`), so it is now
+   opt-in via `kebabbcr=1`;
+3. with the pulse skipped (`noBootLog189`) the sequence reaches
+   `KEBAB COLD: phy calibrate`, then stalls on the first PHY register write.
+
+That last stall is consistent with the measurement in `noBootLog177`: the PHY
+aux root (`0x770a0`) reads ROOT_OFF, so the PHY block has no clock and every
+access to 0x01d87000 wedges the bus.  The roots cannot be started from here
+either - raising UPDATE never returns (`noBootLog181`).
+
+So every route to the controller (adopt ABL's host, halt and reprogram, adopt
+its list, cold start, firmware driver) ends at the same place: the UFS/PHY clock
+roots are stopped and this kernel cannot start them.
+
+What that leaves:
+
+* the clock roots are presumably started by firmware that survived on other
+  boards - the reference port's Mu-Silicium tree is not published, and the
+  vendor `UFSDxe` in ours fails quietly;
+* the vendor kernel clock driver (`gcc-kona.c`) votes for these roots through
+  the RPMh/RPM resource layer, which this port has no driver for.  Bringing up
+  RPMh (or writing the roots by a path that does not stall) is the next real
+  piece of work.
+
+Images: `noBootLog186`/`187` (firmware with UFSDxe), `noBootLog188` (BCR stall),
+`noBootLog189` (PHY stall).  Safe fallbacks: `noBootLog168`, or any image built
+with `kebabcold=0`.

@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..e47233a
+index 0000000..15118e1
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,1291 @@
+@@ -0,0 +1,1482 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -110,6 +110,7 @@ index 0000000..e47233a
 +#define REG_HCS         0x30
 +#define REG_HCE         0x34
 +#define REG_UTRIACR     0x4c
++#define REG_CFG1        0x0dc
 +#define REG_UTRLBA      0x50
 +#define REG_UTRLBAU     0x54
 +#define REG_UTRLDBR     0x58
@@ -518,6 +519,188 @@ index 0000000..e47233a
 +	}
 +	printf("KEBAB UFS: no GPT partition named \"%s\"\n", want);
 +	return ENOENT;
++}
++
++/* ------------------------------------------------------------------ cold start */
++/*
++ * KEBAB: full UFS cold start, transcribed from the working port for this SoC
++ * (drivers/Sm8250Ufs in github.com/ye3912/unixnu-oneplus-8-pro, whose facts come
++ * from the vendor kernel's gcc-kona.c and phy-qcom-ufs-qmp-v4).  The order is
++ * the vendor sequence: power, branch clocks, block reset pulse, PHY soft reset,
++ * PHY power control, calibration tables, SerDes start with a PCS-ready poll,
++ * QUNIPRO select, then the host reset and the request list.
++ *
++ * Opt-in through kebabcold=1: the default boot keeps the old adopt path.
++ */
++struct kebab_phi_write {
++	uint16_t offset;
++	uint32_t value;
++};
++
++static const struct kebab_phi_write kebab_phy_rate_a[] = {
++	{ 0x0c04, 0x01 }, { 0x0094, 0xd9 }, { 0x0158, 0x11 }, { 0x015c, 0x00 }, { 0x00a4, 0x01 },
++	{ 0x010c, 0x02 }, { 0x0058, 0x0f }, { 0x0124, 0x00 }, { 0x01bc, 0x11 }, { 0x00bc, 0x82 },
++	{ 0x0074, 0x06 }, { 0x007c, 0x16 }, { 0x0084, 0x36 }, { 0x00ac, 0xff }, { 0x00b0, 0x0c },
++	{ 0x01ac, 0xac }, { 0x01b0, 0x1e }, { 0x00c4, 0x98 }, { 0x0078, 0x06 }, { 0x0080, 0x16 },
++	{ 0x0088, 0x36 }, { 0x00b4, 0x32 }, { 0x00b8, 0x0f }, { 0x01b4, 0xdd }, { 0x01b8, 0x23 },
++	{ 0x04d8, 0x06 }, { 0x04dc, 0x03 }, { 0x04e0, 0x01 }, { 0x04e4, 0x00 }, { 0x0484, 0xe5 },
++	{ 0x04b8, 0x0c }, { 0x0720, 0x24 }, { 0x071c, 0x0f }, { 0x0724, 0x1e }, { 0x0728, 0x18 },
++	{ 0x0630, 0x0a }, { 0x0634, 0x5a }, { 0x0644, 0xf1 }, { 0x063c, 0x80 }, { 0x0648, 0x81 },
++	{ 0x0608, 0x0e }, { 0x0614, 0x04 }, { 0x0680, 0x6f }, { 0x06e8, 0x04 }, { 0x06ec, 0x00 },
++	{ 0x06f0, 0x09 }, { 0x06f4, 0x07 }, { 0x0710, 0x17 }, { 0x0714, 0x00 }, { 0x0700, 0x20 },
++	{ 0x06f8, 0x80 }, { 0x06fc, 0x01 }, { 0x0770, 0x3f }, { 0x0774, 0xff }, { 0x0778, 0xff },
++	{ 0x077c, 0x7f }, { 0x0780, 0x2c }, { 0x0784, 0x6d }, { 0x0788, 0x6d }, { 0x078c, 0xed },
++	{ 0x0790, 0x3b }, { 0x0794, 0x3c }, { 0x0798, 0xe0 }, { 0x079c, 0xc8 }, { 0x07a0, 0xc8 },
++	{ 0x07a4, 0x3b }, { 0x07a8, 0xb1 }, { 0x07bc, 0x0c }, { 0x06dc, 0x0f }, { 0x0d58, 0x6d },
++	{ 0x0c30, 0x10 }, { 0x0c38, 0x02 }, { 0x0dd8, 0x43 }, { 0x0d24, 0x1f }, { 0x0d50, 0xff },
++	{ 0x0c60, 0x0a },
++};
++
++static const struct kebab_phi_write kebab_phy_second_lane[] = {
++	{ 0x08d8, 0x06 }, { 0x08dc, 0x03 }, { 0x08e0, 0x01 }, { 0x08e4, 0x00 }, { 0x0884, 0xe5 },
++	{ 0x08b8, 0x0c }, { 0x0b20, 0x24 }, { 0x0b1c, 0x0f }, { 0x0b24, 0x1e }, { 0x0b28, 0x18 },
++	{ 0x0a30, 0x0a }, { 0x0a34, 0x5a }, { 0x0a44, 0xf1 }, { 0x0a3c, 0x80 }, { 0x0a48, 0x81 },
++	{ 0x0a08, 0x0e }, { 0x0a14, 0x04 }, { 0x0a80, 0x6f }, { 0x0ae8, 0x04 }, { 0x0aec, 0x00 },
++	{ 0x0af0, 0x09 }, { 0x0af4, 0x07 }, { 0x0b10, 0x17 }, { 0x0b14, 0x00 }, { 0x0b00, 0x20 },
++	{ 0x0af8, 0x80 }, { 0x0afc, 0x01 }, { 0x0b70, 0x3f }, { 0x0b74, 0xff }, { 0x0b78, 0xff },
++	{ 0x0b7c, 0x7f }, { 0x0b80, 0x2c }, { 0x0b84, 0x6d }, { 0x0b88, 0x6d }, { 0x0b8c, 0xed },
++	{ 0x0b90, 0x3b }, { 0x0b94, 0x3c }, { 0x0b98, 0xe0 }, { 0x0b9c, 0xc8 }, { 0x0ba0, 0xc8 },
++	{ 0x0ba4, 0x3b }, { 0x0ba8, 0xb1 }, { 0x0bbc, 0x0c }, { 0x0adc, 0x0f }, { 0x0de0, 0x02 },
++};
++
++static void
++kebab_phy_write_table(uintptr_t phy, const struct kebab_phi_write *table, size_t count)
++{
++	for (size_t i = 0; i < count; i++) {
++		*(volatile uint32_t *)(phy + table[i].offset) = table[i].value;
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static int
++kebab_ufs_cold_start(void)
++{
++#define KEBAB_GCC_BASE  0x00100000ULL
++#define KEBAB_PHY_BASE  0x01d87000ULL
++	uintptr_t gcc = ml_io_map((vm_offset_t)KEBAB_GCC_BASE, 0x80000);
++	uintptr_t phy = ml_io_map((vm_offset_t)KEBAB_PHY_BASE, 0xe00);
++	if (gcc == 0 || phy == 0) {
++		printf("KEBAB COLD: cannot map gcc/phy\n");
++		return EIO;
++	}
++	volatile uint32_t *gdsc = (volatile uint32_t *)(gcc + 0x77004);
++	volatile uint32_t *bcr = (volatile uint32_t *)(gcc + 0x77000);
++
++	printf("KEBAB COLD: gdsc 0x%08x\n", *gdsc);
++	*gdsc = *gdsc & ~1u;
++	for (int i = 0; i < 1000 && (*gdsc & (1u << 31)) == 0; i++) {
++		delay(10);
++	}
++	printf("KEBAB COLD: gdsc after 0x%08x\n", *gdsc);
++
++	{
++		static const uint32_t br[] = { 0x77010, 0x77018, 0x7701c, 0x77020,
++			0x7705c, 0x77064, 0x7709c, 0x770b8, 0x770cc };
++		for (unsigned i = 0; i < sizeof(br) / sizeof(br[0]); i++) {
++			volatile uint32_t *r = (volatile uint32_t *)(gcc + br[i]);
++			*r = (*r | 1u) & ~2u;
++		}
++		printf("KEBAB COLD: branches ungated\n");
++	}
++
++	/*
++	 * The BCR pulse stalls this SoC (noBootLog188 stops right here), and ABL has
++	 * already taken the block out of reset, so it is opt-in only.
++	 */
++	{
++		int bcr_pulse = 0;
++		if (PE_parse_boot_argn("kebabbcr", &bcr_pulse, sizeof(bcr_pulse)) && bcr_pulse != 0) {
++			printf("KEBAB COLD: bcr pulse\n");
++			*bcr = 1;
++			delay(200);
++			*bcr = 0;
++			delay(200);
++		} else {
++			printf("KEBAB COLD: bcr pulse skipped, bcr 0x%08x\n", *bcr);
++		}
++	}
++
++	printf("KEBAB COLD: host phy soft reset\n");
++	ufs_wr(REG_CFG1, ufs_rd(REG_CFG1) | (1u << 1));
++	(void)ufs_rd(REG_CFG1);
++
++	printf("KEBAB COLD: phy power control\n");
++	*(volatile uint32_t *)(phy + 0x0734) &= ~(1u << 5);
++	*(volatile uint32_t *)(phy + 0x0b34) &= ~(1u << 5);
++	*(volatile uint32_t *)(phy + 0x0c04) = 0x1;
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	printf("KEBAB COLD: phy calibrate (%u + %u writes)\n",
++	    (unsigned)(sizeof(kebab_phy_rate_a) / sizeof(kebab_phy_rate_a[0])),
++	    (unsigned)(sizeof(kebab_phy_second_lane) / sizeof(kebab_phy_second_lane[0])));
++	*(volatile uint32_t *)(phy + 0x0c08) = 0x01;
++	kebab_phy_write_table(phy, kebab_phy_rate_a,
++	    sizeof(kebab_phy_rate_a) / sizeof(kebab_phy_rate_a[0]));
++	kebab_phy_write_table(phy, kebab_phy_second_lane,
++	    sizeof(kebab_phy_second_lane) / sizeof(kebab_phy_second_lane[0]));
++	*(volatile uint32_t *)(phy + 0x0c08) = 0x00;
++
++	ufs_wr(REG_CFG1, ufs_rd(REG_CFG1) & ~(1u << 1));
++	(void)ufs_rd(REG_CFG1);
++	delay(1000);
++
++	printf("KEBAB COLD: serdes start\n");
++	*(volatile uint32_t *)(phy + 0x0c00) |= 1u;
++	__asm__ volatile("dsb sy" ::: "memory");
++	int ready = -1;
++	for (int i = 0; i < 1000; i++) {
++		if (*(volatile uint32_t *)(phy + 0x0d80) & 1u) {
++			ready = i;
++			break;
++		}
++		delay(1000);
++	}
++	printf("KEBAB COLD: pcs %s after %d ms\n", ready < 0 ? "NOT-ready" : "ready", ready);
++
++	ufs_wr(REG_CFG1, ufs_rd(REG_CFG1) | (1u << 0));      /* QUNIPRO select */
++	printf("KEBAB COLD: host reset\n");
++	ufs_wr(REG_HCE, 0);
++	for (int i = 0; i < 1000; i++) {
++		if ((ufs_rd(REG_HCS) & 1u) == 0) {
++			break;
++		}
++		delay(10);
++	}
++	ufs_wr(REG_IE, 0);
++	ufs_wr(REG_UTRIACR, 0);
++	ufs_wr(REG_IS, ufs_rd(REG_IS));
++	{
++		uint64_t list = su.dma_pa + DMA_UTRL;
++		uint64_t tm = su.dma_pa + DMA_UTMRL;
++		dma_sync(DMA_UTRL, 1024, true);
++		dma_sync(DMA_UTMRL, 1024, true);
++		ufs_wr(REG_UTRLBA, (uint32_t)list);
++		ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
++		ufs_wr(REG_UTMRLBA, (uint32_t)tm);
++		ufs_wr(REG_UTMRLBAU, (uint32_t)(tm >> 32));
++	}
++	ufs_wr(REG_HCE, 1);
++	for (int i = 0; i < 1000; i++) {
++		if (ufs_rd(REG_HCS) & 1u) {
++			break;
++		}
++		delay(10);
++	}
++	printf("KEBAB COLD: hce 0x%x hcs 0x%x\n", ufs_rd(REG_HCE), ufs_rd(REG_HCS));
++	ufs_wr(REG_UTRLRSR, 1);
++	if (ufs_wait_reg(REG_UTRLRSR, 1, 1)) {
++		printf("KEBAB COLD: list did not run\n");
++		return EIO;
++	}
++	printf("KEBAB COLD: done\n");
++#undef KEBAB_GCC_BASE
++#undef KEBAB_PHY_BASE
++	return 0;
 +}
 +
 +static int
@@ -1213,7 +1396,15 @@ index 0000000..e47233a
 +	}
 +
 +
-+	error = ufs_take_over_host();
++	{
++		int cold = 0;
++		if (PE_parse_boot_argn("kebabcold", &cold, sizeof(cold)) && cold != 0) {
++			printf("KEBAB UFS: cold start requested\n");
++			error = kebab_ufs_cold_start();
++		} else {
++			error = ufs_take_over_host();
++		}
++	}
 +	if (!error && kebab_ring_probe() == ENXIO) {
 +		return ENXIO;
 +	}
