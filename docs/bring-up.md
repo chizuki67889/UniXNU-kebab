@@ -2332,3 +2332,42 @@ Remaining honest options: adopt the working sibling repository (validated UFS,
 display, touch on this device), or write a firmware UFS bring-up from the vendor
 kernel's clock/PHY program - the latter is what the reference port's own
 Mu-Silicium tree does, and it is not published.
+
+Update (12-07d, end of session): firmware log infrastructure works; the RPMh
+interface dump is not captured yet.
+
+What is in place and verified:
+
+* `KebabFwLog` ring (0xF44C0000, 64 pages, 'KFLG') is built into our firmware,
+  the framebuffer serial library appends every rendered byte, the region is
+  reserved in `MemoryMapLib`, and `kebabfwlog=1` exports it to the panel from
+  XNU (`noBootLog192`/`193`).
+* The reference `KebabRpmhProbeDxe` is integrated too: `noBootLog194` logs
+  `KRP: probe armed: t5 in 5 s, eod on EndOfDxe`, so the probe runs and its
+  DEBUG output reaches the ring.
+* The firmware transcript shows the vendor `UFSDxe` failing in its entry point
+  (`Error: Image at ... start failed: 00000000000001`) with no message of its
+  own, and our payload ramdisk installing cleanly
+  (`[KebabRamDisk] block device installed: Success`).
+
+The missing piece for the RPMh work is the probe's own dump: it fires on a 5 s
+timer and again at EndOfDxe, which is later than XNU's first read of the ring.
+`kebabfwlog` now reads the ring a second time from the mount-failure path and
+paints it big, but that path is only reached when UFS is skipped
+(`kebabskipufs=1`), and the last two attempts did not reach it - one because
+`kebabcold=1` was still armed (the cold start stalls at the PHY), the next with
+the argument removed because the adopt path rings the doorbell and wedges the
+bus.  `noBootLog199` (`kebabskipufs=1`, no cold start) was expected to reach it;
+the panel reading was inconclusive.
+
+Next session, in order:
+
+1. Confirm `noBootLog199` reaches `KEBAB UFS: skipped by kebabskipufs` and then
+   the big-text firmware-log view; if not, check that the argument reaches the
+   kernel (`strings` the payload, or print it in `kebab_ufs_init`).
+2. Read the `KRP: t5 ... iface=0x...` dump from that view.  `RpmhDxe` ships as a
+   vendor binary in the FV (`CB29F4D1-...RpmhDxe`), so the interface has to be
+   called through the pointer the probe reports, not through a header.
+3. With the interface known, vote the UFS clock resources on from firmware (the
+   vendor kernel's clock driver does this through RPMh), then let XNU adopt a
+   host whose roots are running - the state the working sibling port boots in.

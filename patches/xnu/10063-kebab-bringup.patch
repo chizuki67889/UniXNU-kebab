@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..3c7990c
+index 0000000..bf5cb09
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,1606 @@
+@@ -0,0 +1,1636 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -1225,7 +1225,7 @@ index 0000000..3c7990c
 + * framebuffer serial library appends every byte it renders, so this is the DXE
 + * transcript - including whatever the vendor UFS driver said before XNU started.
 + */
-+static void
++void
 +kebab_fwlog_dump(void)
 +{
 +#define KEBAB_FWLOG_PA   0xF44C0000ULL
@@ -1315,9 +1315,26 @@ index 0000000..3c7990c
 +							hit = 1;
 +						}
 +						if (a == 'K' || a == 'k') {
-+							if (b == 'F' || b == 'f' || b == 'L' || b == 'l') {
-+								hit = 1;
++							if (b == 'F' || b == 'f' || b == 'L' || b == 'l' ||
++							    b == 'R' || b == 'r') {
++								hit = 1;   /* KFLG, KRP */
 +							}
++						}
++						/* rpmh / probe / clock / phy / smmu / table / t5 / eod */
++						if ((a == 'r' || a == 'R') && (b == 'p' || b == 'P')) {
++							hit = 1;
++						}
++						if ((a == 'p' || a == 'P') && (b == 'r' || b == 'R') && d == 'o') {
++							hit = 1;
++						}
++						if ((a == 'c' || a == 'C') && b == 'l' && d == 'o') {
++							hit = 1;
++						}
++						if ((a == 'p' || a == 'P') && b == 'h' && d == 'y') {
++							hit = 1;
++						}
++						if ((a == 's' || a == 'S') && b == 'm' && d == 'm') {
++							hit = 1;
 +						}
 +						if (hit) {
 +							break;
@@ -1387,6 +1404,19 @@ index 0000000..3c7990c
 +	printf("KEBAB UFS: init enter\n");
 +	kebab_fwlog_dump();
 +	kebab_gcc_probe();
++	{
++		/*
++		 * KEBAB: diagnostic bail-out.  Everything above is read-only; the host
++		 * reset and the first doorbell below can wedge the interconnect, which
++		 * keeps the rest of the boot (and the second firmware-log read) from
++		 * running.  kebabskipufs=1 stops right here.
++		 */
++		int skip = 0;
++		if (PE_parse_boot_argn("kebabskipufs", &skip, sizeof(skip)) && skip != 0) {
++			printf("KEBAB UFS: skipped by kebabskipufs, no host access\n");
++			return ENOTSUP;
++		}
++	}
 +	kebab_gcc_enable();
 +	kebab_ice_probe();
 +	kebab_ufs_mark(0, 0xFFFF8000u);
@@ -3401,7 +3431,7 @@ index 0000000..d0f9aec
 +
 +#endif /* KEBAB */
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
-index bb558ee..caf86e2 100644
+index bb558ee..3725490 100644
 --- a/bsd/kern/bsd_init.c
 +++ b/bsd/kern/bsd_init.c
 @@ -203,6 +203,35 @@
@@ -3700,7 +3730,7 @@ index bb558ee..caf86e2 100644
  #endif
  
  	/*
-@@ -814,82 +900,89 @@ bsd_init(void)
+@@ -814,82 +900,108 @@ bsd_init(void)
  #include <loop.h>
  #if NLOOP > 0
  	bsd_init_kprintf("calling loopattach\n");
@@ -3815,6 +3845,25 @@ index bb558ee..caf86e2 100644
 +			if (++kebab_mount_attempts >= 3) {
 +				printf("KEBAB: root mount failed %d times (errno %d), stopping here\n",
 +				    kebab_mount_attempts, kebab_err);
++				{
++					/*
++					 * KEBAB: the firmware RPMh probe dumps at a 5 s timer and at
++					 * EndOfDxe, which is later than the first read of the ring.
++					 * Read it again here so those lines reach the panel.
++					 */
++					extern void kebab_fwlog_dump(void);
++					delay(4000000);
++					printf("KEBAB: second firmware log read\n");
++					kebab_fwlog_dump();
++					{
++						/* KEBAB: leave the newest firmware lines on the panel, big */
++						extern void kebab_log_dump_top(void);
++						kebab_log_dump_top();
++						for (;;) {
++							delay(1000000);
++						}
++					}
++				}
 +				printf("KEBAB: rootdev '%s' args '%s'\n", rootdevice, PE_boot_args());
 +				printf("KEBAB: end of bsd_init reachable path\n");
 +				for (;;) {
@@ -3824,7 +3873,7 @@ index bb558ee..caf86e2 100644
  		}
  		rootdevice[0] = '\0';
  #if CONFIG_NETBOOT
-@@ -908,7 +1001,9 @@ bsd_init(void)
+@@ -908,7 +1020,9 @@ bsd_init(void)
  		printf("cannot mount root, errno = %d\n", err);
  	}
  
@@ -3834,7 +3883,7 @@ index bb558ee..caf86e2 100644
  
  	mountlist.tqh_first->mnt_flag |= MNT_ROOTFS;
  
-@@ -1103,21 +1198,55 @@ bsdinit_task(void)
+@@ -1103,21 +1217,55 @@ bsdinit_task(void)
  kern_return_t
  bsd_autoconf(void)
  {
@@ -3893,7 +3942,7 @@ index bb558ee..caf86e2 100644
  }
  
  
-@@ -1129,7 +1258,9 @@ setconf(void)
+@@ -1129,7 +1277,9 @@ setconf(void)
  	u_int32_t       flags;
  	kern_return_t   err;
  
