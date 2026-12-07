@@ -2183,3 +2183,49 @@ Next avenues, in order of expected value:
 Recovery: the device falls into EDL after each ring attempt; hold power for 15 s,
 boot to FASTBOOT with vol-up + vol-down + power, then
 `fastboot flash boot_a <stock boot image>` or an MSM/QFIL restore.
+
+Update (12-07): the first doorbell takes the whole interconnect down, not just a
+helper thread.
+
+The ring probe (`kebabring=1`) builds the TUR in slot 0, starts a kernel thread
+whose only action is the doorbell store, waits 20 ms in the main thread and then
+reads the apps-SMMU.  Results:
+
+* `noBootLog184`: `KEBAB RING: helper started, waiting` is the last line.  The
+  probe then printed `done`/DBR/IS - i.e. it read the UFS block - and that read
+  is what killed the main thread.
+* `noBootLog185` removed every UFS access after the ring and reads only the SMMU
+  (0x15000000, a different bridge): still black, EDL.
+
+So the rejection is not local to the controller: the doorbell makes the UFS
+master issue a fetch that the NoC/XPU refuses, and the failing access wedges the
+bus the whole SoC shares.
+
+Also confirmed from the firmware side: `docs/patches/mu-silicium-kebab.patch`
+disables `QcomPkg/Drivers/UFSDxe` ("vendor driver hangs/asserts"), so the only
+component that ever brought UFS up is **ABL**.  ABL keeps its own descriptors and
+its own XPU windows; nothing in our chain re-programs them for the memory XNU
+owns, and XNU's window starts at 0xC0000000 (3 GiB) while the controller's
+DMA is happily used by ABL below that.
+
+Consequences for the port:
+
+* the kernel cannot make this controller DMA into its own memory, at any address
+  it can allocate (measured: 8.4 and 8.7 GiB, and a 1 GiB owned window at
+  3-4 GiB - all fault);
+* root forcing, ICE and SMMU inspection are all dead ends from XNU's side;
+* what is missing is firmware-side ownership of UFS (clocks, PHY, ICE and the
+  XPU resource group for the UFS master), which the working kebab port does in
+  its own Mu-Silicium tree.
+
+Options, in order of likelihood of success:
+
+1. Bring UFS up in our firmware (UEFI/DarwinBoot) the way the reference does,
+   instead of relying on ABL's leftovers.
+2. Adopt the working sibling repository for this device (16 KiB pages, iOS
+   16.7.16, UFS + display + touch already validated).
+3. Keep this 4 KiB / iPadOS branch as a kernel-side research vehicle and accept
+   that storage is blocked until (1) happens.
+
+Recovery after each ring test: hold power 15 s, vol-up + vol-down + power for
+FASTBOOT, then flash a stock `boot_a` or restore with MSM/QFIL.
