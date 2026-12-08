@@ -2416,3 +2416,45 @@ Next experiments, cheapest first:
    timeout.
 3. If UPDATE still stalls, treat the RCG block as unusable from XNU and move the
    clock programming into firmware, where the vendor UEFI/RPMh path exists.
+
+Update (12-08): **the UFS clock roots are running.** Firmware-side clock
+programming works where the kernel's does not.
+
+`KebabUfsClockDxe` (new DXE driver in the Mu-Silicium tree) runs the same
+sequence XNU cannot: GDSC power, nine branch clocks, then for each of the four
+RCG roots `CFG.SRC_SEL`, `CMD.ROOT_EN`, `CMD.UPDATE` - and deliberately **no
+read-back after UPDATE**, because that read is what wedges the bus from XNU.
+
+`noBootLog203` logs:
+
+    FWH| Loading driver ... KebabUfsClockDxe.efi
+    FWH| [KUFSCLK] gdsc before f822f000 / after f822f000
+    FWH| [KUFSCLK] branch 77010 221 -> 221 ... (all nine)
+    FWH| [KUFSCLK] rcg 77024 before cmd 0 cfg 100103
+    FWH| [KUFSCLK] rcg 77024 cfg <- 100103 (sel 1)
+    FWH| [KUFSCLK] rcg 7706c before cmd 0 cfg 103
+    FWH| [KUFSCLK] rcg 77084 before cmd 0 cfg 100103
+    FWH| [KUFSCLK] rcg 770a0 before cmd 0 cfg 0
+    FWH| [KUFSCLK] done, no read-back after UPDATE
+
+and then, from XNU:
+
+    KEBAB GCC: root axi_rcg 0x00000002
+
+0x00000002 is ROOT_EN set with ROOT_OFF clear: **the AXI root is running**, where
+every earlier image read 0x80000000.  Two things follow:
+
+1. the RCG block is reachable and programmable - just not from XNU, where any
+   UPDATE is followed by an unreadable register;
+2. in UEFI the roots already read `cmd 0` (not ROOT_OFF), so something between
+   DXE and XNU (ExitBootServices or DarwinBoot) leaves them stopped; the driver
+   now starts them again at DXE time and they survive into the kernel.
+
+`noBootLog205` re-enabled the UFS commands against that state: the takeover
+still succeeds and the first doorbell still wedges the SoC.  So the clock root
+was necessary but not sufficient - what remains is the data path itself
+(NoC/BCM vote for the UFS master, or XPU), which is the next layer the task book
+lists.
+
+Until that is solved the safe images are the ones with `kebabskipufs=1`
+(`noBootLog204`), which reaches the mount loop and shows the firmware log.

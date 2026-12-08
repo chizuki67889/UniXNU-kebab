@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..0f1da61
+index 0000000..adfad0e
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,1693 @@
+@@ -0,0 +1,1753 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -575,6 +575,65 @@ index 0000000..0f1da61
 +		*(volatile uint32_t *)(phy + table[i].offset) = table[i].value;
 +	}
 +	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++/*
++ * KEBAB: minimal, documented RCG2 enable, following drivers/clk/qcom/clk-rcg2.c
++ * for sm8250 (gcc_parent_map_0 = { BI_TCXO 0, GPLL0_OUT_MAIN 1, GPLL0_OUT_EVEN 6 }).
++ *
++ *   CFG2: [4:0] SRC_DIV, [10:8] SRC_SEL, [13:12] MODE, [20] HW_CLK_CTRL
++ *   CMD : [0] UPDATE, [1] ROOT_EN, [31] ROOT_OFF
++ *
++ * Differences from the earlier attempts: HW_CLK_CTRL is NOT touched (hardware
++ * gating is not a prerequisite and setting it may park the root), the parent is
++ * programmed explicitly before the update, and the status is read once after a
++ * delay instead of polling, so a wedged read cannot hide a timeout.
++ *
++ * Off by default, enabled with kebabrcg=1.
++ */
++static int
++kebab_rcg_enable(void)
++{
++#define KEBAB_GCC_BASE 0x00100000ULL
++	static const struct { uint32_t off; uint32_t sel; const char *name; } roots[] = {
++		{ 0x77024, 1, "axi     " },   /* GPLL0_OUT_MAIN, map_0 */
++		{ 0x7706c, 1, "ice     " },
++		{ 0x77084, 1, "unipro  " },
++		{ 0x770a0, 0, "phy_aux " },   /* map_3: BI_TCXO is sel 0 */
++	};
++	int enabled = 0;
++	if (!PE_parse_boot_argn("kebabrcg", &enabled, sizeof(enabled)) || enabled == 0) {
++		printf("KEBAB RCG: skipped (kebabrcg=0)\n");
++		return 0;
++	}
++	uintptr_t gcc = ml_io_map((vm_offset_t)KEBAB_GCC_BASE, 0x80000);
++	if (gcc == 0) {
++		printf("KEBAB RCG: cannot map\n");
++		return EIO;
++	}
++	for (unsigned i = 0; i < sizeof(roots) / sizeof(roots[0]); i++) {
++		volatile uint32_t *cmd = (volatile uint32_t *)(gcc + roots[i].off);
++		volatile uint32_t *cfg = (volatile uint32_t *)(gcc + roots[i].off + 4);
++		uint32_t c0 = *cmd, f0 = *cfg;
++		printf("KEBAB RCG: %s before cmd 0x%08x cfg 0x%08x\n", roots[i].name, c0, f0);
++
++		uint32_t f1 = (f0 & ~(0x7u << 8)) | (roots[i].sel << 8);
++		*cfg = f1;
++		printf("KEBAB RCG: %s cfg -> 0x%08x (sel %u)\n", roots[i].name, *cfg, roots[i].sel);
++
++		*cmd = c0 | (1u << 1);            /* ROOT_EN */
++		printf("KEBAB RCG: %s root_en 0x%08x\n", roots[i].name, *cmd);
++		*cmd = *cmd | (1u << 0);          /* UPDATE */
++		printf("KEBAB RCG: %s update 0x%08x\n", roots[i].name, *cmd);
++
++		delay(10000);                     /* 10 ms, then a single read */
++		uint32_t c2 = *cmd;
++		printf("KEBAB RCG: %s after 0x%08x root_off %u\n",
++		    roots[i].name, c2, (c2 >> 31) & 1u);
++	}
++	printf("KEBAB RCG: done\n");
++#undef KEBAB_GCC_BASE
++	return 0;
 +}
 +
 +static int
@@ -1459,6 +1518,7 @@ index 0000000..0f1da61
 +{
 +	printf("KEBAB UFS: init enter\n");
 +	kebab_fwlog_dump();
++	kebab_rcg_enable();
 +	kebab_smmu_probe();
 +	kebab_gcc_probe();
 +	{
