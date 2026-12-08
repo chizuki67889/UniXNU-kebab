@@ -2458,3 +2458,35 @@ lists.
 
 Until that is solved the safe images are the ones with `kebabskipufs=1`
 (`noBootLog204`), which reaches the mount loop and shows the firmware log.
+
+Update (12-08b): RPMh is reachable from firmware, but only as a binary interface.
+
+`KebabRpmhDumpDxe` (firmware) locates the RPMh protocol and halts so one
+photograph carries the answer.  Note: `ConOut` does not exist while DXE drivers
+dispatch, so the dump goes through `DEBUG()` (which reaches the framebuffer
+serial port and the KFLG ring); printing with `gST->ConOut` produced nothing.
+
+Result on the device:
+
+    [KRPM] locate
+    [KRPM] status   0x0000000000000000
+    [KRPM] iface    0x00000000b2f9b0d8
+    ...
+
+so the protocol is present and `LocateProtocol` succeeds.  There is however **no
+header for it anywhere in the tree** (`grep -r e1d0b573` finds only this port's
+own files): the vendor `RpmhDxe` ships as a binary inside the FV, and the GUID
+itself had to be taken from the reference probe, which derived it from the
+binary.  Calling the interface therefore needs the vtable layout to be
+reconstructed from the image - the next real piece of work if the NoC/BCM vote
+turns out to be what blocks the UFS data path.
+
+Session state:
+
+* UFS clock roots are started by firmware and survive into XNU (`root axi_rcg`
+  reads 0x00000002), the first real breakthrough after days of work;
+* the first doorbell still wedges the interconnect, so the remaining layer is the
+  data path: NoC/BCM bandwidth vote for the UFS master, or XPU permissions;
+* safe image: `noBootLog204` (`kebabskipufs=1`) reaches the mount loop;
+* diagnostic images: `noBootLog203`/`206`/`207` (firmware clock driver and RPMh
+  dump) - 207 halts in DXE on purpose.
