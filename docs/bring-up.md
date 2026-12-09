@@ -2490,3 +2490,43 @@ Session state:
 * safe image: `noBootLog204` (`kebabskipufs=1`) reaches the mount loop;
 * diagnostic images: `noBootLog203`/`206`/`207` (firmware clock driver and RPMh
   dump) - 207 halts in DXE on purpose.
+
+Update (12-09): the RPMh protocol interface is mapped out.
+
+`KebabRpmhDumpDxe` (prints through DEBUG, then halts) produced:
+
+    [KRPM] status    0x0000000000000000
+    [KRPM] iface     0x00000000b2f9b0d8
+    [KRPM] word      0x00000000b2f9a001   <- word[0], low bit set
+    [KRPM] word      0x00000000b2f8d5a4
+    [KRPM] word      0x00000000b2f8d5bc
+    [KRPM] word      0x00000000b2f8d5f8
+    [KRPM] word      0x00000000b2f8d634
+    [KRPM] word      0x00000000b2f8d678
+    [KRPM] word      0x00000000b2f8d6bc
+    [KRPM] word      0x00000000b2f8d700
+    [KRPM] halted, photograph this screen
+
+`RpmhDxe` therefore loads at 0xb2f80000 and publishes a table whose entries sit
+at RVAs 0xd5a4, 0xd5bc, 0xd5f8, 0xd634, 0xd678, 0xd6bc and 0xd700 - inside the
+binary's `.text` (mapped at VA 0x1000, size 0xd000, so RVA 0xd5a4 is valid).
+Disassembling those wrappers is the next step for any NoC/BCM vote.
+For completeness, a scan of the PE's `.data` also finds a 24-entry pointer array
+at `.data+0x0e0`, which is presumably the driver's own internal dispatch table.
+
+Also measured in the same boot (all from the firmware transcript):
+
+    [KUFSCLK] gdsc before/after f822f000
+    [KUFSCLK] branch 77010 221 -> 221  (and the other eight)
+    [KUFSCLK] rcg 77024 before cmd 0 cfg 100103 / cfg <- 100103 (sel 1)
+    [KUFSCLK] rcg 7706c before cmd 0 cfg 103 / cfg <- 103 (sel 1)
+    [KUFSCLK] rcg 77084 before cmd 0 cfg 100103 / cfg <- 100103 (sel 1)
+    [KUFSCLK] rcg 770a0 before cmd 0 cfg 0 / cfg <- 0 (sel 0)
+    [KUFSCLK] done, no read-back after UPDATE
+
+A reserved low-memory DMA window for UFS was also added and validated:
+`{"Kebab UFS DMA", 0x93000000, 0x10000}` in `MemoryMapLib` (the first attempt at
+0x90000000 overlapped `PIL Reserved`, which spans 0x8BF00000..0x92400000 and
+the firmware refused to boot with a clear message).  `kebablowdma=1` makes the
+kernel use that window instead of `kmem_alloc_contig`, so a DMA placed below the
+kernel window can finally be tested with the clock roots running.

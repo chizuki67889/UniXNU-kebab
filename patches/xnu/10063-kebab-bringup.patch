@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..adfad0e
+index 0000000..083a143
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,1753 @@
+@@ -0,0 +1,1773 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -1538,7 +1538,26 @@ index 0000000..adfad0e
 +	kebab_ice_probe();
 +	kebab_ufs_mark(0, 0xFFFF8000u);
 +	{
-+		extern uint64_t gDramBase, gDramSize;
++		/*
++	 * KEBAB: firmware reserves 64 KiB at 0x90000000 (below the kernel window,
++	 * which starts at 0xC0000000) for UFS DMA.  Every earlier low-address test
++	 * ran while the clock roots were still stopped; with the firmware clock
++	 * driver running they can finally be tried for real.
++	 */
++	{
++		int low = 0;
++		if (PE_parse_boot_argn("kebablowdma", &low, sizeof(low)) && low != 0) {
++			vm_offset_t va = ml_io_map((vm_offset_t)0x93000000ULL, 0x10000);
++			if (va != 0) {
++				su.dma = va;
++				su.dma_pa = 0x93000000ULL;
++				printf("KEBAB UFS: low DMA at 0x93000000 (firmware reserved)\n");
++				goto kebab_dma_ready;
++			}
++			printf("KEBAB UFS: cannot map the low DMA window\n");
++		}
++	}
++	extern uint64_t gDramBase, gDramSize;
 +		extern boot_args *PE_state_boot_args;
 +		printf("KEBAB UFS: dram base 0x%llx size 0x%llx\n",
 +		    (unsigned long long)gDramBase, (unsigned long long)gDramSize);
@@ -1641,6 +1660,7 @@ index 0000000..adfad0e
 +		    (unsigned long long)su.dma, (unsigned long long)su.dma_pa);
 +		return EINVAL;
 +	}
++kebab_dma_ready:
 +	/* kmem_alloc_contig wires contiguous pages; verify before publishing DMA. */
 +	printf("KEBAB UFS: verifying %u bytes of contiguity\n", (unsigned int)DMA_SIZE);
 +	for (vm_size_t off = 0; off < DMA_SIZE; off += 0x1000) {
