@@ -2530,3 +2530,43 @@ A reserved low-memory DMA window for UFS was also added and validated:
 the firmware refused to boot with a clear message).  `kebablowdma=1` makes the
 kernel use that window instead of `kmem_alloc_contig`, so a DMA placed below the
 kernel window can finally be tested with the clock roots running.
+
+Update (12-10): firmware clock roots plus a firmware-reserved DMA window - the
+first abort is now the kernel's own bookkeeping, not the bus.
+
+Build chain that made it this far:
+
+* `noBootLog203`: `KebabUfsClockDxe` starts the four UFS RCG roots at DXE; XNU
+  then reads `root axi_rcg 0x00000002` (ROOT_EN set, ROOT_OFF clear).
+* `noBootLog207`/`208`: `KebabRpmhDumpDxe` printed the RPMh protocol interface
+  (`status 0`, `iface 0xb2f9b0d8`, seven table words) and halted on purpose; it
+  had to be removed again because the halt stops the boot before XNU
+  (`noBootLog209` looked "stuck in UEFI" for that reason).
+* `{"Kebab UFS DMA", 0x93000000, 0x10000}` in `MemoryMapLib` reserves a low
+  window; the first attempt at 0x90000000 overlapped `PIL Reserved`
+  (0x8BF00000..0x92400000) and the firmware refused to boot, which was a clean
+  diagnostic.
+* `kebablowdma=1` makes the driver use that window instead of
+  `kmem_alloc_contig`.
+
+Three kernel-side faults surfaced in sequence, all inside `kebab_ufs_init`
+(symbolised from the panic PC/LR) and all caused by treating firmware DRAM as if
+it were a kernel allocation:
+
+1. `noBootLog210`: data abort in the contiguity check - `pmap_find_phys` knows
+   nothing about the reserved window.  Fixed by skipping the walk when
+   `su.firmware_dma` is set.
+2. `noBootLog211`: data abort right after the skip - `dma_sync()` runs
+   `dc civac` on a mapping that `ml_io_map` created as device memory, which
+   faults.  Fixed by returning early from `dma_sync` for the reserved window
+   (it is uncached, so no maintenance is needed).
+3. `noBootLog212`: still a data abort at pc 0xfffffff007475ef0,
+   lr 0xfffffff007475a98 - both inside `kebab_ufs_init`, i.e. the next thing the
+   takeover does with that window.  This is where the session stopped.
+
+State: the low-DMA path gets further than anything before (no EDL, no bus wedge -
+the SoC survives and reports a normal kernel data abort), and the remaining issue
+is the driver's own handling of a device-mapped DMA window.  Next step is to stop
+using `ml_io_map` for it: reserve the window in the ADT and let XNU map it as
+normal cached memory, or keep the window but move the descriptor access behind a
+uncached-safe accessor.

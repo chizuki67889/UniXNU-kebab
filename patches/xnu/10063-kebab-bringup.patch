@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..083a143
+index 0000000..deae81b
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,1773 @@
+@@ -0,0 +1,1796 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -170,6 +170,7 @@ index 0000000..083a143
 +	vm_offset_t low;			/* low-memory UTRD/UCD block (8 KiB) */
 +	uint64_t low_pa;
 +	uint64_t utrl_pa;
++	int firmware_dma;		/* window reserved by firmware, not in pmap */
 +	uint8_t lun;
 +	uint64_t device_blocks;
 +	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
@@ -215,6 +216,17 @@ index 0000000..083a143
 +dma_sync(uint32_t off, uint32_t len, bool for_device)
 +{
 +	uint64_t ctr;
++
++	/*
++	 * KEBAB: the firmware-reserved window is mapped as device memory by
++	 * ml_io_map; cache maintenance instructions on that mapping fault, which is
++	 * exactly the data abort seen right after "skipping the pmap walk".  The
++	 * mapping is uncached, so no maintenance is needed at all.
++	 */
++	if (su.firmware_dma) {
++		__asm__ volatile("dsb sy" ::: "memory");
++		return;
++	}
 +	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
 +	vm_size_t line = (vm_size_t)4 << ((ctr >> 16) & 0xf);
 +	vm_offset_t start = su.dma + off;
@@ -1551,6 +1563,7 @@ index 0000000..083a143
 +			if (va != 0) {
 +				su.dma = va;
 +				su.dma_pa = 0x93000000ULL;
++				su.firmware_dma = 1;
 +				printf("KEBAB UFS: low DMA at 0x93000000 (firmware reserved)\n");
 +				goto kebab_dma_ready;
 +			}
@@ -1662,6 +1675,15 @@ index 0000000..083a143
 +	}
 +kebab_dma_ready:
 +	/* kmem_alloc_contig wires contiguous pages; verify before publishing DMA. */
++	if (su.firmware_dma) {
++		/*
++		 * KEBAB: the window is firmware-reserved DRAM, so pmap_find_phys knows
++		 * nothing about it and walking it here faults the kernel (data abort at
++		 * the verification loop).  It is contiguous by construction.
++		 */
++		printf("KEBAB UFS: firmware DMA window, skipping the pmap walk\n");
++		goto kebab_takeover;
++	}
 +	printf("KEBAB UFS: verifying %u bytes of contiguity\n", (unsigned int)DMA_SIZE);
 +	for (vm_size_t off = 0; off < DMA_SIZE; off += 0x1000) {
 +		ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)(su.dma + off));
@@ -1687,6 +1709,7 @@ index 0000000..083a143
 +	}
 +
 +
++kebab_takeover:
 +	{
 +		int cold = 0;
 +		if (PE_parse_boot_argn("kebabcold", &cold, sizeof(cold)) && cold != 0) {
