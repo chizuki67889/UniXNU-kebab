@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..8511ded
+index 0000000..97b371d
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,1792 @@
+@@ -0,0 +1,1836 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -1546,6 +1546,49 @@ index 0000000..8511ded
 +#undef KEBAB_GCC_BASE
 +}
 +
++/*
++ * KEBAB: make the UFS streams bypass the apps-SMMU.
++ *
++ * The live SMMU has no match for the UFS stream IDs (SMR 0x0e0 / 0x4e0 read
++ * valid=0), so the host is an "unmatched stream".  Whether that bypasses or
++ * faults depends on sCR0.USFCFG; a fault on the very first descriptor fetch is
++ * exactly what wedges the interconnect here.  Programming the two UFS entries as
++ * S2CR TYPE=BYPASS (0b10) makes the translation explicit without touching the
++ * display's entry at 0x080.
++ *
++ * Opt-in: kebabsmb=1.
++ */
++static void
++kebab_smmu_bypass(void)
++{
++#define KEBAB_SMMU_BASE 0x15000000ULL
++	int enabled = 0;
++	if (!PE_parse_boot_argn("kebabsmmu", &enabled, sizeof(enabled)) || enabled == 0) {
++		return;
++	}
++	uintptr_t s = ml_io_map((vm_offset_t)KEBAB_SMMU_BASE, 0xd0000);
++	if (s == 0) {
++		printf("KEBAB SMMU: cannot map for bypass\n");
++		return;
++	}
++	printf("KEBAB SMMU: scr0 before 0x%08x\n", *(volatile uint32_t *)(s + 0x00));
++
++	static const uint32_t sid[] = { 0x0e0, 0x4e0 };
++	for (unsigned i = 0; i < sizeof(sid) / sizeof(sid[0]); i++) {
++		volatile uint32_t *smr = (volatile uint32_t *)(s + 0x800 + 4 * sid[i]);
++		volatile uint32_t *s2cr = (volatile uint32_t *)(s + 0xc00 + 4 * sid[i]);
++		/* S2CR first: TYPE = 0b10 (bypass), then make the SMR match the stream. */
++		*s2cr = (*s2cr & ~0x3u) | 0x2u;
++		*smr = (1u << 31) | (sid[i] & 0x7fffu);
++		__asm__ volatile("dsb sy" ::: "memory");
++		printf("KEBAB SMMU: sid 0x%03x s2cr 0x%08x smr 0x%08x\n",
++		    sid[i], *s2cr, *smr);
++	}
++	printf("KEBAB SMMU: sgfsr 0x%08x sgfsyn0 0x%08x\n",
++	    *(volatile uint32_t *)(s + 0x48), *(volatile uint32_t *)(s + 0x50));
++#undef KEBAB_SMMU_BASE
++}
++
 +static int
 +kebab_ufs_init(void)
 +{
@@ -1569,6 +1612,7 @@ index 0000000..8511ded
 +	}
 +	kebab_gcc_enable();
 +	kebab_ice_probe();
++	kebab_smmu_bypass();
 +	kebab_ufs_mark(0, 0xFFFF8000u);
 +
 +	int error = 0;

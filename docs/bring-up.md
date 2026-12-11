@@ -2614,3 +2614,37 @@ register map in the material at hand - the same conclusion the task book reached
 as its seventh priority.
 
 Safe images: `noBootLog204` (kebabskipufs=1).  Diagnostic: `noBootLog213`.
+
+Update (12-11b): SMMU bypass for the UFS streams changes nothing.
+
+`kebabsmmu=1` programmes the two UFS stream entries as `S2CR.TYPE = 0b10`
+(bypass) and makes `SMR` match the SID, leaving the display's entry at 0x080
+alone, then reports SCR0, both S2CR/SMR pairs and SGFSR before the takeover.
+`noBootLog215` still drops into EDL after `ring tag 0`.
+
+The exclusion list is now complete for everything this port can reach:
+
+    clock roots      started by firmware, read back as 0x00000002 in XNU
+    GDSC             PWR_ON
+    branch clocks    nine enabled, CLK_OFF clear
+    ICE              all registers zero, no keyslot
+    apps-SMMU        UFS SIDs unmatched; explicit bypass changes nothing
+    DMA window       firmware-reserved 0x93000000 below the kernel window
+    request lists    UTRLBA/UTMRBA installed and read back identically
+    host             takeover and list start both succeed
+
+Only the UFS master's access-control layer (XPU/NoC) is left, and no register
+map for it exists in the material at hand (`grep -ri xpu` over the vendor
+binaries and the reference drivers yields nothing beyond the note that a fault
+there is indistinguishable from an SMMU fault without the global fault status -
+which we read, and it is 0).
+
+What would move this forward:
+
+1. a kona XPU/BCM register map, or the vendor kernel's `xpu`/`bcm` driver, to
+   grant the UFS master the DRAM range XNU owns;
+2. or the working sibling repository, where this layer is already solved.
+
+Images: `noBootLog213` (full takeover, panics in the command path before the
+dc-zva fix), `noBootLog214` (reaches `ring tag 0`, then EDL), `noBootLog215`
+(SMMU bypass, same outcome).  Safe: `noBootLog204`.
