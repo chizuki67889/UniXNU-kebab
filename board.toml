@@ -142,6 +142,7 @@ kernel_args = [
   "kebabfwlog=1",
   "kebablowdma=1",
   "kebabsmmu=1",
+  "kebabnoring=1",
 ]
 
 # OnePlus ABL on kebab: header v2 / 4096-byte pages. "fastboot boot" is refused by

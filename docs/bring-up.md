@@ -2648,3 +2648,41 @@ What would move this forward:
 Images: `noBootLog213` (full takeover, panics in the command path before the
 dc-zva fix), `noBootLog214` (reaches `ring tag 0`, then EDL), `noBootLog215`
 (SMMU bypass, same outcome).  Safe: `noBootLog204`.
+
+Update (12-11c): the host reports a fatal error before the first doorbell - the
+v2 task book's HCS decode was the right lead.
+
+Two real bugs fixed from that review:
+
+1. `UTMRLRSR` was left at 0.  The takeover stops both lists and only restarted
+   `UTRLRSR`, so `HCS.UTMRLRDY` could never set; both are now restarted.
+2. the readiness check now decodes HCS bit by bit and gives up (without ringing)
+   if the lists are not ready.
+
+`noBootLog217` (with `kebabnoring=1`, so the doorbell is not written at all):
+
+    KEBAB UFS: takeover HCE 0x1 HCS 0x11f IS 0x400 RSR 0x1 TRSR 0x0 DBR 0x0 TDBR 0x0
+    KEBAB UFS: lists stopped RSR 0x0 TRSR 0x0
+    KEBAB UFS: install UTRLBA 0x93000000 UTMRBA 0x93003000
+    KEBAB UFS: readback UTRLBA 0x93000000 UTMRBA 0x93003000
+    KEBAB UFS: start lists
+    KEBAB UFS: HCS 0x0000011f dp 1 utrlrdy 1 utmrrdy 1 uicrdy 1 err 0x1 pwr 1
+    KEBAB UFS: takeover done
+    KEBAB UFS: MARK_A ring tag 0 cdb 00 len 0
+    KEBAB UFS: MARK_skip noring=1, descriptor built, not ringing
+    KEBAB UFS: root unavailable: 5; continuing without it
+
+So with both run-stop registers set, the host is fully ready for the first time
+(`utrlrdy`, `utmrrdy`, `uicrdy` all 1) - but **HCS bit 4 is set, i.e. the
+controller is reporting a fatal host error**, and `IS` has 0x400 pending.  That
+is the state the first doorbell has been wedging on: the driver has been
+submitting commands to a host that already considers itself failed.
+
+Next: clear that error.  `IS` is write-1-to-clear and the driver already does
+that, so what remains is HCS bit4, which a host reset (`HCE 0 -> 1`) should
+clear.  That reset used to leave the host dead, but every earlier attempt ran
+with the clock roots stopped - now the firmware has them running, so the
+sequence is worth retrying, followed by a fresh HCS decode before any command.
+
+Images: `noBootLog217` is the diagnostic build (no doorbell, reaches the mount
+loop).  Safe: `noBootLog204`.

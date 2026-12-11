@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..97b371d
+index 0000000..2c88a2b
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,1836 @@
+@@ -0,0 +1,1882 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -124,6 +124,7 @@ index 0000000..97b371d
 +#define CAP_64AS        (1u << 24)
 +#define HCS_DP          (1u << 0)
 +#define HCS_UTRLRDY     (1u << 1)
++#define HCS_UTMRLRDY    (1u << 2)
 +#define IS_FATAL        ((1u << 11) | (7u << 16))
 +#define HOST_TIMEOUT_US 100000u
 +#define UFS_MMIO_BASE   0x01d84000ull
@@ -373,9 +374,26 @@ index 0000000..97b371d
 +	}
 +	__asm__ volatile("dsb sy" ::: "memory");
 +
-+	printf("KEBAB UFS: ring tag %u cdb %02x len %u\n", su.lun, cdb[0], len);
++	printf("KEBAB UFS: MARK_A ring tag %u cdb %02x len %u\n", su.lun, cdb[0], len);
++	{
++		/*
++		 * KEBAB: no-ring mode for diagnosis.  MARK_A prints, then the doorbell store
++		 * (MARK_B) or the controller's fetch (MARK_C) is what has been wedging the
++		 * bus, so a run that stops here tells us the descriptor and HCS state
++		 * without taking the SoC down.
++		 */
++		int noring = 0;
++		if (PE_parse_boot_argn("kebabnoring", &noring, sizeof(noring)) && noring != 0) {
++			printf("KEBAB UFS: MARK_skip noring=1, descriptor built, not ringing\n");
++			ufs_fail();
++			return EIO;
++		}
++	}
 +	ufs_wr(REG_UTRLDBR, 1);
-+	printf("KEBAB UFS: rung, DBR 0x%x IS 0x%x\n", ufs_rd(REG_UTRLDBR), ufs_rd(REG_IS));
++	printf("KEBAB UFS: MARK_B rung, DBR 0x%x IS 0x%x\n", ufs_rd(REG_UTRLDBR), ufs_rd(REG_IS));
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("KEBAB UFS: MARK_C barrier done, DBR 0x%x IS 0x%x\n",
++	    ufs_rd(REG_UTRLDBR), ufs_rd(REG_IS));
 +	uint64_t deadline;
 +	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
 +	deadline += mach_absolute_time();
@@ -855,13 +873,41 @@ index 0000000..97b371d
 +		return EIO;
 +	}
 +
++	/*
++	 * KEBAB: both lists were stopped above, so both have to be started again.
++	 * Leaving UTMRLRSR at 0 keeps HCS.UTMRLRDY clear and the host never reports
++	 * itself ready, which is what the v2 task book flags as the first thing to
++	 * verify before any doorbell.
++	 */
 +	printf("KEBAB UFS: start lists\n");
 +	ufs_wr(REG_UTRLRSR, 1);
-+	if (ufs_wait_reg(REG_UTRLRSR, 1, 1) ||
-+	    ufs_wait_reg(REG_HCS, HCS_UTRLRDY, HCS_UTRLRDY)) {
-+		printf("KEBAB UFS: transfer list did not start, HCS 0x%x\n", ufs_rd(REG_HCS));
++	ufs_wr(REG_UTMRLRSR, 1);
++	if (ufs_wait_reg(REG_UTRLRSR, 1, 1) || ufs_wait_reg(REG_UTMRLRSR, 1, 1)) {
++		printf("KEBAB UFS: run-stop registers did not take, RSR 0x%x TRSR 0x%x\n",
++		    ufs_rd(REG_UTRLRSR), ufs_rd(REG_UTMRLRSR));
 +		ufs_wr(REG_UTRLRSR, 0);
++		ufs_wr(REG_UTMRLRSR, 0);
 +		return EIO;
++	}
++	{
++		/* bounded wait, then a per-bit decode of HCS (offset 0x30) */
++		uint32_t h = 0;
++		int ready = 0;
++		for (int i = 0; i < 200; i++) {
++			h = ufs_rd(REG_HCS);
++			if ((h & (HCS_UTRLRDY | HCS_UTMRLRDY)) == (HCS_UTRLRDY | HCS_UTMRLRDY)) {
++				ready = 1;
++				break;
++			}
++			delay(1000);
++		}
++		printf("KEBAB UFS: HCS 0x%08x dp %u utrlrdy %u utmrrdy %u uicrdy %u err 0x%x pwr %u\n",
++		    h, (h >> 0) & 1u, (h >> 1) & 1u, (h >> 2) & 1u, (h >> 3) & 1u,
++		    (h >> 4) & 3u, (h >> 8) & 7u);
++		if (!ready) {
++			printf("KEBAB UFS: host did not report both lists ready, not ringing\n");
++			return EIO;
++		}
 +	}
 +	printf("KEBAB UFS: takeover done\n");
 +	return 0;
