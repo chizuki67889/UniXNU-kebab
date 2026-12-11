@@ -2570,3 +2570,47 @@ is the driver's own handling of a device-mapped DMA window.  Next step is to sto
 using `ml_io_map` for it: reserve the window in the ADT and let XNU map it as
 normal cached memory, or keep the window but move the descriptor access behind a
 uncached-safe accessor.
+
+Update (12-11): the takeover now runs end to end on the firmware-reserved DMA
+window; the first doorbell still wedges the SoC.
+
+`kebab_ufs_init` was rewritten because every failure since 12-10 traced back to
+the same structural mistake: the low-DMA path had been inserted with a `goto`
+that skipped the host mapping, so `su.regs` stayed NULL and the first register
+read faulted at address 0.  The function is now laid out as: probes -> skip
+bail-out -> ADT lookup and host mapping -> VER/CAP check -> DMA window choice ->
+alignment check -> optional contiguity walk -> takeover.
+
+Two device-mapped-memory bugs surfaced while getting there, both real:
+
+* `bzero()` on the `ml_io_map` window can emit `dc zva`, which faults on device
+  memory - replaced by `kebab_dma_zero()`, an explicit volatile word loop for the
+  firmware window;
+* `dma_sync()`'s `dc civac` has the same problem - it returns early when
+  `su.firmware_dma` is set (the mapping is uncached, so nothing is needed).
+
+`noBootLog213` then shows the complete takeover:
+
+    KEBAB UFS: mapping 0x1d84000 size 0x30000 / mapped at 0xfffffff700000000
+    KEBAB UFS: VER 0x300 CAP 0x1587031f HCE 0x1 HCS 0x101
+    KEBAB UFS: low DMA at 0x93000000 (firmware reserved)
+    KEBAB UFS: firmware DMA window, skipping the pmap walk
+    KEBAB UFS: DMA PA 0x93000000 size 0x6000
+    KEBAB UFS: lists stopped RSR 0x0 TRSR 0x0
+    KEBAB UFS: install UTRLBA 0x93000000 UTMRBA 0x93003000
+    KEBAB UFS: readback UTRLBA 0x93000000 UTMRBA 0x93003000
+    KEBAB UFS: start lists
+    KEBAB UFS: takeover done
+
+and `noBootLog214` gets past the command setup to `ring tag 0`, after which the
+SoC drops into EDL again.
+
+So with the clock roots running, both list bases installed and read back, the
+DMA window inside firmware-reserved DRAM below the kernel window, no ICE keyslot
+and no SMMU translation, the first doorbell still takes the interconnect down.
+Every layer this port can check by itself now passes; what remains is the
+access-control layer for the UFS master (XPU/NoC), which has no documented
+register map in the material at hand - the same conclusion the task book reached
+as its seventh priority.
+
+Safe images: `noBootLog204` (kebabskipufs=1).  Diagnostic: `noBootLog213`.
