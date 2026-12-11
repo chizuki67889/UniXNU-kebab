@@ -2672,17 +2672,24 @@ Two real bugs fixed from that review:
     KEBAB UFS: MARK_skip noring=1, descriptor built, not ringing
     KEBAB UFS: root unavailable: 5; continuing without it
 
-So with both run-stop registers set, the host is fully ready for the first time
-(`utrlrdy`, `utmrrdy`, `uicrdy` all 1) - but **HCS bit 4 is set, i.e. the
-controller is reporting a fatal host error**, and `IS` has 0x400 pending.  That
-is the state the first doorbell has been wedging on: the driver has been
-submitting commands to a host that already considers itself failed.
+So with both run-stop registers set the host is fully ready for the first time
+(`utrlrdy`, `utmrrdy`, `uicrdy` all 1) **and its error field reads 0** (confirmed
+by re-reading the panel; an earlier note here said bit 4 was set, which was a
+misread).  `IS` still has 0x400 pending, which the driver's write-1-to-clear
+handles.
 
-Next: clear that error.  `IS` is write-1-to-clear and the driver already does
-that, so what remains is HCS bit4, which a host reset (`HCE 0 -> 1`) should
-clear.  That reset used to leave the host dead, but every earlier attempt ran
-with the clock roots stopped - now the firmware has them running, so the
-sequence is worth retrying, followed by a fresh HCS decode before any command.
+The descriptor is also built the way the v2 task book expects: `DW0`
+UFS_STORAGE with DD=0 for a TUR, `DW2` = OCS sentinel 0x0f, UCD at base+0x1000
+with the command UPIU at +0, the response area at +0x200 and the PRDT at +0x400
+(`DW6` = 0x00800080, `DW7` offset 256 dwords, length 0).
+
+What is left is the doorbell store itself: `MARK_A` prints and `MARK_B` never
+does, so either the MMIO write to `UTRLDBR` does not retire or the controller's
+fetch that it triggers wedges the interconnect before the write completes - the
+two cases Test 4 of the task book is meant to separate.  The next run should
+write an ordinary UFS register (e.g. `IE`) immediately before the doorbell and
+print a marker after it, which shows whether plain stores to this block still
+complete at that moment.
 
 Images: `noBootLog217` is the diagnostic build (no doorbell, reaches the mount
 loop).  Safe: `noBootLog204`.
