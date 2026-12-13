@@ -8,6 +8,18 @@
 set -euo pipefail
 DEVICE=${UNIXNU_DEVICE:-$PWD/device}
 
+sed -i '' -e 's/MACHINE_CONFIGS=BCM2837/MACHINE_CONFIGS=KEBAB/g' \
+  -e 's/DEVELOPMENT_ARM64_BCM2837/DEVELOPMENT_ARM64_KEBAB/g' \
+  -e 's/mach.development.bcm2837/mach.development.kebab/g' \
+  scripts/build-xnu-4k-baseline.sh
+find out -path '*/tree/scripts/build-xnu-4k-baseline.sh' -exec sed -i '' \
+  -e 's/MACHINE_CONFIGS=BCM2837/MACHINE_CONFIGS=KEBAB/g' \
+  -e 's/DEVELOPMENT_ARM64_BCM2837/DEVELOPMENT_ARM64_KEBAB/g' \
+  -e 's/mach.development.bcm2837/mach.development.kebab/g' {} + 2>/dev/null || true
+find out/feeds -path '*/scripts/build-xnu-4k-baseline.sh' -exec sed -i '' \
+  -e 's/MACHINE_CONFIGS=BCM2837/MACHINE_CONFIGS=KEBAB/g' \
+  -e 's/DEVELOPMENT_ARM64_BCM2837/DEVELOPMENT_ARM64_KEBAB/g' \
+  -e 's/mach.development.bcm2837/mach.development.kebab/g' {} + 2>/dev/null || true
 python3 - "$DEVICE" <<'PY'
 import re
 import subprocess
@@ -36,16 +48,23 @@ board.write_text(text)
 series = device / 'patches/xnu/series'
 series.parent.mkdir(parents=True, exist_ok=True)
 series.write_text('arch:../../../patches/xnu/local-availability.patch\n'
+                   '10063-kebab-machine-config.patch\n'
+                   '10063-kebab-bingic-header.patch\n'
+                   '10063-kebab-bsd-markers.patch\n'
+                   '10063-kebab-entry-marker.patch\n'
+                   '10063-kebab-sp-print.patch\n'
+                   '10063-kebab-fiq-fallback.patch\n'
                    'arch:../../../patches/xnu/disabled-deferred-reclaim.patch\n'
                    'arch:../../../patches/xnu/non-apple-pmap-field.patch\n'
                    'arch:../../../patches/xnu/source-machine-layer.patch\n'
                    'arch:../../../patches/xnu/apple-only-cpu-tunables.patch\n'
                    'arch:../../../patches/xnu/architectural-timer-entry.patch\n'
-                   '10063-kebab-gic-vtimer.patch\n'                   'arch:../../../patches/xnu/source-pthread-bootstrap.patch\n'
+                   'arch:../../../patches/xnu/source-pthread-bootstrap.patch\n'
                    '10063-include-sdk.patch\n'
                    'arch:../../../patches/xnu/non-apple-iommu-bootstrap.patch\n'
                    'arch:../../../patches/xnu/non-apple-cache-monitor.patch\n'
                    'arch:../../../patches/xnu/native-4k-bootstrap-capacity.patch\n'
+                   'arch:../../../patches/xnu/native-4k-user-abi.patch\n'
                    'arch:../../../patches/xnu/zzx-pmap-sync-64bit-pa.patch\n'
                    'component:XnuPrelink/patches/xnu-10063.141.1-security-init.patch\n'
                    'component:XnuPrelink/patches/xnu-10063.141.1-sparse-index.patch\n'

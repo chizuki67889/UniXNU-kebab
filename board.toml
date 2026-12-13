@@ -61,7 +61,7 @@ archives = [
 # IPSW ever changes.
 [kernel.prelink]
 tool = "kits/NativePrelink/emit_prelink.py"
-kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped.noctf"
+kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_KEBAB/mach.development.kebab"
 kernelcache_sha256 = "f18b4df865405f2a287b84977d7aca745e056d656d9fc9df1662970ce2969de7"
 slide = "-0x1000000"
 early_security_init = "com.apple.driver.AppleMobileFileIntegrity=0xfffffff005ab4ae0"
@@ -129,7 +129,7 @@ size_mib = 64
 loader = "firmware"
 title = "kebab first boot: source 4K XNU to console"
 dram_size = "0xC0000000"   # one 3 GiB DRAM window at 0xC0000000
-panic_screen = true
+panic_screen = false
 # No entry probe: this is the baseline boot image.
 kernel_args = [
   "-v",
@@ -138,6 +138,8 @@ kernel_args = [
   "rootrw=0",
   "keepsyms=1",
   "kt_fixed_zones=120",
+  "kebabgcc=1",
+  "kebabfwlog=1",
 ]
 
 # OnePlus ABL on kebab: header v2 / 4096-byte pages. "fastboot boot" is refused by
@@ -152,6 +154,12 @@ pagesize = 4096
 kernel_offset = 0x8000
 tags_offset = 0x100
 dtb_offset = 0x1f00000
+
+[adt]
+# Absolute UFS host-controller window; the BSD UFS driver reads it from the
+# root /kebab-ufs node as two little-endian 64-bit cells.
+kebab_ufs_base = 0x01D84000
+kebab_ufs_size = 0x30000
 
 [adt.chosen.u32]
 display-scale = 2

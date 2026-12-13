@@ -877,7 +877,6 @@ tree keeps only the three verified `bsd_init` rets.
 
 
 
-<<<<<<< Updated upstream
 ## 2026-11-04: the early-root build and the new-kernel regression
 
 The source-level early root hook is now in
@@ -905,7 +904,6 @@ has not been reached yet.
 Next: compare the new kernel's early bootstrap with `kernel-base-ci`, or get
 UART output before GIC. The early-root source patch remains staged for the
 next successful kernel.
-=======
 ## 2026-11-04: no-early control and the probe-stub fragility
 
 - The `no-early` control kernel (no early-root patch, binary GIC, bring-up
@@ -925,7 +923,6 @@ next successful kernel.
 - Branches: `no-early` (control, no early-root), `no-srcgic` (binary-GIC
   variant with the source-GIC patch removed). Main keeps the source-GIC and
   early-root patches.
->>>>>>> Stashed changes
 
 
 ## 2026-11-08: early boot bisection
@@ -990,25 +987,1891 @@ Next: use the full QEMU device build (B) once the Linux toolchain is
 installed, or fix the raw fixture's boot_args window. The device is not
 flashed for these tests.
 
+## 2026-11-22: 4 KiB early boot - three page-table bugs and the stage bars
 
-## 2026-11-12: QEMU full-device boot
+The 4 KiB kernel stopped between the kernel entry and `arm_init`. Bistecting
+with PSCI resets had blamed `PE_init_cpu`; that conclusion was wrong. The
+following defects were found in `osfmk/arm64/start.s` and fixed:
 
-The full QEMU device path (`UniXNU-qemu`, `qemu_defconfig`) was built and
-booted. After installing the Linux toolchain, building the archive set
-(ArmDTPlatform, ArmCpu, NativeAES, pthread, mockfs, link stubs, PMGR,
-corecrypto) and using the AAVMF firmware and a 1 GiB guest, the run reached:
+1. `create_l1_table_entry` and `create_l2_block_entries` had an extra
+   `lsl #(TTE_SHIFT)` on the `add` that forms the entry pointer, on top of the
+   `lsl #(TTE_SHIFT)` that already converts the index to a byte offset. Every
+   entry was written eight table slots too far, so the bootstrap tables were
+   mostly empty.
+2. The `adrp lr, EXT(arm_init)` sequence had lost its `add x22 / sub x23`.
+   `adrp` is PC-relative, so with the MMU off it yields the *physical* address;
+   without the conversion the `ret` jumped at a physical address instead of the
+   kernel KVA.
+3. `TCR_EL1.T1SZ` was forced to 16. The 4 KiB geometry selects
+   `T1SZ_BOOT`/`T0SZ_BOOT` = 26 (38-bit VA, L1 index bits 37:30); 16 made the
+   hardware walk an L0 table that the bootstrap code never builds.
 
-```text
-bsd_autoconf: calling kminit
-apfs_module_start: ... com.apple.filesystems.apfs, v2236.140.6
-Waiting on <dict ... IOProviderClass IOMedia ... UUID 04769D26-...>
-```
+`10063-kebab-sp-print.patch` was also a hard blocker: the QEMU probe stores to
+the **KVA** stack while the MMU is still off, i.e. to physical `0xffff...`, and
+the CPU takes a data abort. The patch is now disabled (`*.patch.disabled`) and
+the code was removed. The 11-09 note "the SP-print probe faults earlier" had
+identified this, but the probe had been re-applied to the series.
 
-So the 4 KiB kernel, prelink, IOKit, APFS and bsd_init all work under QEMU;
-the run stops at the expected root IOMedia wait because this configuration
-has no OS root image. The earlier KEBAB 900E is therefore not a 4 KiB kernel
-or UFS defect: it is specific to the board handoff (boot_args/DT/firmware),
-which is where the next device work belongs.
+### Observation method
 
-QEMU was run with 1 GiB (`dram_size`/`owned_memory_size` reduced for the
-WSL host) and AAVMF instead of the macOS EDK2 path.
+Colour names were unreliable (the panel scanout is BGRA; alpha-0 colours are
+ambiguous), so the markers are now **stage bars**: `KEBAB_STAGE n` clears the
+screen to black and paints `n` white bars at the top. Counting bars is
+independent of the channel order. Current ladder:
+
+    1  _start                     7  TCR written
+    2  start_first_cpu            8  TTBR0/TTBR1/MAIR written
+    3  boot_args copied           9  VBAR written
+    4  bootstrap pool invalidated 10 SCTLR written (MMU on)
+    5  V=P + KVA mappings built   11 about to return to arm_init
+    6  TTEs visible (dsb)         12 arm_init entered (paints itself)
+
+`arm_init` paints 12 bars from C.
+
+### The framebuffer is outside the boot_args window
+
+`0x9C000000` is not covered by the TTBR0 identity mapping built from
+`boot_args.memSize`, so **every marker store after the MMU is enabled faulted
+in `start_first_cpu`**. The kernel was being killed by the debug marker, not by
+the MMU. Two consequences:
+
+- the "MMU-on blue marker" reports from earlier sessions were the store
+  faulting, never the kernel reaching `arm_init`;
+- the `arm_init` C marker would kill a real boot the same way.
+
+A debug-only device identity mapping for the framebuffer (2 MiB blocks, ATTRINDX
+1, plus an L2 table allocated from the bootstrap pool when the 1 GiB region is
+not covered by the kernel window) was added to `start_first_cpu`. With it the
+post-MMU bars are visible and the MMU transition was proven to work: enabling
+the MMU, executing `mrs`, disabling it again and painting 10 bars succeeds.
+
+### Current blocker
+
+With the MMU on and the identity mapping working, the `ret` to the `arm_init`
+KVA still does not execute (11 bars, no 12). The TTBR1 L1/L2 entries for that
+KVA were reported missing by an MMU-on check and are now re-checked with the MU
+off; `start_first_cpu` paints a persistent band at row 2000 when the entries are
+missing. Next steps:
+
+1. If the band appears: the KVA bootstrap mapping did not create the entry the
+   return address needs. Print/encode `x22`, `x23`, `x30` and the KVA L1 index
+   to find out which of them is not what `DarwinBoot` documents (entry pa
+   `0x80004000`, window 3 GiB).
+2. If it does not appear: the table is right and the problem is the walk -
+   read `TTBR1_EL1` and `TCR_EL1` back after writing them and encode them in
+   bars.
+3. Only then look at `arm_init` itself; `PE_init_cpu`/`fiq_context_init` are
+   still commented out on this path.
+
+Update (late 11-22): three independent, MMU-off checks - the live x3 L1
+pointer right after the KVA create_bootstrap_mapping call, TTBR1_EL1 later,
+and the same after pinning x22 to VM_KERNEL_LINK_ADDRESS / x23 to the real
+load address - all report that the KVA L1 entry for the rm_init address is
+missing. So the boot_args bases are not the cause; the store either lands in a
+different table or is overwritten. The image 
+oBootLog39 encodes the three
+checks as 1/2/3 bands at the bottom of the panel. Next: run this same kernel in
+the QEMU full-device build and inspect ootstrap_pagetables in the monitor, or
+instrument the L1 store itself.
+
+Update (late 11-22, second pass): the KVA mapping problem was worked around by
+building the KVA L1 entry and the 64 MiB kernel-image block mapping by hand in
+start_first_cpu (the create_bootstrap_mapping call did not leave the entry
+TTBR1 needed). With that, rm_init is reached for the first time (12 bars) and
+the boot now runs through processor_bootstrap into rm_vm_init.
+
+Current stop (image 
+oBootLog45, bars painted by kebab_bars()): 31 bars,
+then black and the Qualcomm 900E port. The ladder is 12 = rm_init entry,
+13..18 = sign/slide/cpu_data_init/PE_init_platform(FALSE)/Apple timer
+config/platform_stall, 19..25 = ml_parse_cpu_topology .. rm_vm_init,
+26..31 = rm_vm_init sub-steps (26 entry, 27 before oot_tte, 28 after the
+bootstrap-pool sanity check, 29 after vail_start, 30 after init_ptpages,
+31 after the getsegdatafromheader block), 32 = before pmap_bootstrap,
+33 = after it, 34 = function end.
+
+So the crash is between the mach-o segment parsing and pmap_bootstrap. The
+first thing in that window is kernel_mach_header_is_in_fileset() and the
+PE_get_kc_header() assertions (ssert(segPLKTEXTEXECB &&
+!segSizePLKTEXTEXEC) etc.); with the synthesized prelink those are the most
+likely panic, followed by rm_vm_expand_kernel_el0_mappings().
+
+Next: put a bar right after the fileset block, and try a build that skips the
+fileset branch (kernel_mach_header_is_in_fileset() forced false) to see
+whether the assertions are the stop.
+
+Update (11-23): the TTBR1 switch was split into two probes. With the bootstrap
+tables, `set_mmu_ttb_alternate(cpu_ttep)` succeeds (39 bars) - so the kernel
+pmap built by `init_ptpages` does map the running code - but the first marker
+after `set_mmu_ttb(invalid_ttep)` faults. The reason is that the framebuffer
+(`0x9C000000`) is outside `boot_args.memSize`, so neither the static kernel
+mapping nor the physmap covers it: with TTBR0 invalidated there is no VA for
+the panel any more, and every post-switch marker store is a data abort. A
+kernel with no post-switch markers (image `noBootLog49`) still stops at 39 bars,
+so the marker was not the only problem, but it hides everything after the
+switch.
+
+Attempts to give the kernel pmap its own framebuffer mapping regressed to 38
+bars (image `noBootLog52`): the 16 MiB device block installer placed just
+before `set_mmu_ttb_alternate` faults while it runs. It needs a branch-by-branch
+probe (L1 entry empty / table / block, `alloc_ptpage` result) before it can be
+trusted. Note `arm_vm_map()` is only compiled under
+`__ARM_KERNEL_PROTECT__ || XNU_MONITOR`, which is why the block installer
+writes the L1/L2 entries by hand.
+
+Process note: a failed kernel build still lets `buildimg.sh` package the stale
+`kernel.macho`; check the build log's `== kernel: ... sha256` line before
+flashing.
+
+Next: (1) probe the FB block installer branch by branch, (2) once post-switch
+markers work, walk `pmap_bootstrap` and the rest of `arm_init`, (3) remember
+`PE_init_cpu`/`fiq_context_init` are still commented out.
+
+Update (11-24): QEMU virt is now usable for this kernel. `make-kebab-adt.py`
+takes `KEBAB_ADT_DRAM_BASE` and `UNIXNU_QEMU_ACCEL=tcg` (timebase 62.5 MHz), so
+a kebab payload can be staged into the QEMU profile's ESP with `run-qemu.py`
+(1 GiB) and a 512 MiB window. Two things came out of it:
+
+1. The QEMU 4K reference kernel (same XNU source) reaches
+   `Failed to mount root device @IOKitBSDInit.cpp:904`; its panic screen shows
+   `TCR=0x22a51a251a`, `SCTLR=0x3454593d`, i.e. exactly the values the kebab
+   kernel writes. The generic 4 KiB path is therefore sound.
+2. DarwinBoot reports the kernel's virtual base as the **lowest segment**
+   (`__PRELINK_TEXT`, `0xFFFFFFF00427C000`), not the mach header's link address
+   (`0xfffffff007004000`). XNU corrects that itself in
+   `Lkernelcache_base_found` (`x18 = mh_pa - BA_PHYS_BASE`), but `start.s`
+   computed `arm_init`'s return KVA *before* that correction, so `lr` was
+   shifted by the segment offset. The hand-written KVA mapping added on 11-22
+   made that shifted address executable, which "worked" but left the kernel
+   running 0x2D88000 above its link addresses: every absolute reference (mach-o
+   header, segment table) points at the wrong KVA, which is why `arm_vm_init`
+   died after `arm_init` started.
+
+Fix applied: compute `lr` after the base correction and drop the hand-written
+KVA mapping (`noBootLog54`). Device result: 11 bars plus the single band at row
+2080, i.e. the TTBR1 table still has no L1 entry for `x22`, even though the KVA
+`create_bootstrap_mapping` call runs. Next: dump `x18`, `x22`, `x23` and the
+TTBR1 entry index on the device (bars or a persistent band pattern) to find out
+whether `x18` is zero there (then `x22` is the `__PRELINK_TEXT` base and the
+bootloader's pair needs fixing), and compare `TTBR1_EL1` against the `x3` table
+pointer used by the mapping.
+
+Update (11-25): the reason `arm_init` was never entered is now known.  The
+`KEBAB_STAGE` macro loads its band stride into **x14**, and one of those
+markers (stage 15) sat between the V=P and KVA `create_bootstrap_mapping`
+calls.  x14 is the KVA virtual cursor, so the KVA mapping computed its L1
+index from 0x87000 instead of the kernel base and wrote the entry at index 0.
+`arm_init`'s entry was therefore never mapped, no matter what `lr`/`x19` said;
+the QEMU page-table dump showed exactly that (`L1[0] = table`, everything
+else empty).  Removing the marker fixed it (`noBootLog60`).
+
+With that one change the kernel now runs through `arm_init`, `arm_vm_init`,
+`init_ptpages`, `arm_vm_prot_init`, `arm_vm_physmap_init` and the TTBR switch:
+the bars reach mark 40, the first marker painted after `kva_active` (the
+`phystokv()` + cache flush path works, so the frame buffer is reachable through
+the kernel pmap after all).  It stops before mark 41 (`pmap_bootstrap`); marks
+44/45/46/47 bisect the window between `kva_active` and `sane_size`.
+
+Markers now read `boot_args` + 0x28 (`Video.v_baseAddr`, 64-bit aligned) and
+become silent when that value is not a 32-bit physical address, so the same
+kernel can boot in QEMU where no frame buffer base is handed over.
+
+Update (11-26): QEMU's boot_args explain the platform split.  On QEMU virt the
+arguments are
+
+    virtBase = 0xFFFFFFF00427C000   (__PRELINK_TEXT, not the mach header)
+    physBase = 0x4807C000           (the mach header's own PA)
+    memSize  = 0x20000000
+
+so `x18 = _mh_execute_header - BA_PHYS_BASE` is zero, the base correction in
+`Lkernelcache_base_found` does nothing and `x22` keeps the wrong value.  On the
+device DarwinBoot places the image so that `x18` is non-zero, the correction
+runs, and `x22` becomes `0xfffffff007004000`.  That is why the same kernel
+clears the MMU enable on the device and faults on the first translated fetch in
+QEMU.
+
+The fix to try next: stop trusting `boot_args.virtBase` in `start.s`.  Set
+`x22 = 0xfffffff007004000` (the mach header's link address, known at build
+time) and `x23 = x0` (the mach header's runtime PA).  Every segment is placed
+relative to that header, so one consistent pair is enough for both platforms.
+
+Update (11-26b): `start.s` now derives the base pair from the mach header
+instead of trusting `boot_args`: `x22 = VM_KERNEL_LINK_ADDRESS` (the header's
+link address, a build-time constant) and `x23 = x0` (its runtime physical
+address).  The slide is still subtracted from `x24` so the bootstrap mapping
+starts at the header.  QEMU moved past the fetch that used to fault
+(`0x4b217844` -> `0x4b217858`), so the constant is right, but it still dies on
+a translated fetch later in the bootstrap.
+
+On the device the ladder still stops at the TTBR0 invalidation
+(`set_mmu_ttb(invalid_ttep)`), which is now bisected by compact marks placed
+around it: 41 after the invalid TTBR0, 42 after `flush_mmu_tlb()`, 43 after
+`kva_active = TRUE`.  `kebab_kva_on` is set before the switch so those markers
+paint through `phystokv()` on TTBR1 while TTBR0 is already invalid.
+
+Note for the next session: QEMU zeroes RAM when the guest resets, so a page
+table dumped after the crash is meaningless; only the first `-d int` exception
+tells the truth.
+
+Update (11-26c): the marker blackout after the TTBR switch is explained.  The
+panel's physical address is below `gPhysBase` on this board (the DarwinBoot
+window starts above the framebuffer), and `phystokv()` panics for any PA
+outside `[gPhysBase, gPhysBase + real_phys_size)`.  Every post-switch marker
+called `phystokv(kebab_fb_pa)` and therefore panicked right after the switch -
+which also explains why the earlier hand-written framebuffer mappings and the
+`phystokv`-based painters never showed anything.
+
+For bring-up the kernel now keeps the bootstrap V=P map in TTBR0
+(`set_mmu_ttb(invalid_ttep)` is commented out) and leaves `kebab_kva_on`
+FALSE, so the markers keep painting through their physical address.  Restore
+`set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK)` and the KVA path once the kernel
+boots past this point; a real fix maps the framebuffer into the kernel pmap
+(e.g. in `arm_vm_physmap_init` or via the video console later).
+
+Photo analysis note: counting stripes from a hand-held photo needs the actual
+pitch (56 px for `kebab_bars`, 16 px for `kebab_bars_compact`); the code bars
+(`kebab_code`, four full-width bars at rows 2250/2290/2330/2370) are the
+unambiguous channel.
+
+Update (11-27): the kernel changes are now one reproducible patch.  Until today
+the port lived only in the cached work tree
+(`out/.../tree/.cache/xnu-work`), so a fresh build produced a kernel without any
+of the bring-up fixes.  `patches/xnu/10063-kebab-bringup.patch` now carries the
+whole delta (39 files: the arch patches, the earlier `10063-kebab-*.patch`
+series and every later fix, plus the new files `bsd/dev/kebab_ufs.c`,
+`bsd/kern/source_pthread_bootstrap.c`, `config/MASTER.arm64.kebab` and
+`pexpert/pexpert/arm64/KEBAB.h`), and `patches/xnu/series` selects only it.
+
+The series must not list the individual patches any more: the combined patch
+already contains their hunks (the XnuPrelink security-init and sparse-index
+patches both touch this tree), and applying both fails with
+"patch does not apply".
+
+The framework checkout was also moved forward: `origin/main` is 633 commits
+ahead of the `old-fw` branch this port started from, and it reads this device
+repository through the same `board.toml`.  The worktree at
+`/home/moemo/unixnu/UniXNU-main` builds the kebab kernel with the combined
+patch; the old checkout stays at `old-fw` as the known-good fallback.
+
+Update (11-27b): the upstream framework builds this kernel, but its firmware
+path does not boot on kebab yet.  A kernel built by
+`/home/moemo/unixnu/UniXNU-main` (upstream `origin/main`, 633 commits newer
+than the `old-fw` branch) links and prelinks fine, and packaging that kernel
+with the old framework produces a working boot image (`noBootLog83`).  The same
+kernel packaged entirely by the new framework boots to a black screen or the
+menu (`noBootLog82`), so the difference is in the new firmware volume or boot
+image writer, not in XNU.
+
+Two local fixes were needed for the new framework:
+
+* `scripts/kebab_stubs.c` defines `arm64_platform_sleep_hook` as a null data
+  symbol.  Newer ArmCpu revisions declare it `weak_import` and assign to it,
+  which the kebab link cannot leave undefined.
+* the new `scripts/unixnu/bootimg.py` does not pass `--dtb` to mkbootimg for
+  header v2, so a v2 board (kebab) fails with "DTB image must not be empty".
+  The header-v2 dtb argument from the old framework was ported over; the image
+  then packs, but the result still does not boot.
+
+Until the firmware path is understood, the working recipe is: build the kernel
+with either checkout, then pack the image with the old framework
+(`tmp/buildimg.sh`, which takes `KERNEL=`).
+
+Update (11-27c): QEMU is not the faster channel it looked like.  With the
+current kernel it faults on a *prefetch* at the physical address 0x4b217858
+right after the MMU is enabled, i.e. the CPU runs with the MMU on but branches
+to a physical address (TTBR0 then reports a translation fault).  That is a
+different failure from the device, which boots past the switch, so QEMU cannot
+stand in for the device yet.
+
+For the device the marker channel was rebuilt again: `kebab_digit()` paints the
+mark number as large seven-segment digits (40x90 px each, at row 2200), so a
+photo or a spoken description gives the exact mark instead of a stripe count.
+Marks 41-49 and the `arm_init` tail codes 10-14 use it.
+
+Update (11-27d): the seven-segment number never appeared (`noBootLog84`), so
+the mark right after the TTBR0 step (`kebab_digit(41)`) still does not run.
+Since `set_mmu_ttb(invalid_ttep)` is commented out for bring-up, TTBR0 keeps
+the bootstrap identity map and the markers write through their physical
+address; a marker that does not appear therefore means execution stops before
+it, not that the panel is unreachable.
+
+Next session: place a digit mark immediately after `kebab_bars(39)` (before any
+of the switch calls) to prove the renderer works, then move it forward one
+call at a time.
+
+Update (11-28): the work-tree edits are not persistent by themselves.  Every
+build re-clones `.cache/xnu-work` from the feed and replays
+`patches/xnu/series`, so anything edited directly in the tree is gone by the
+next build.  That is why the seven-segment markers never appeared in
+`noBootLog84`: the digit code existed only in the tree, the build re-created
+the tree from the patch, and the kernel came out without it.
+
+The workflow is therefore: edit the work tree, re-export
+`patches/xnu/10063-kebab-bringup.patch`
+(`git add -N` the new files, `git diff > patch`, `git reset`), and only then
+build.  The patch now carries the digit renderer and the `kebab_digit()`
+marks, and `kebab_digit(99)` is painted at the entry of `arm_init` as a proof
+that the renderer reaches the panel.
+
+Update (11-28b): the kernel now finishes `arm_init`.  With the seven-segment
+markers in the patch (`noBootLog86`) the panel shows **14**, which is the mark
+placed after `kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF)`:
+
+    10 arm_vm_init() returned
+    11 sleep_token_buffer_init()
+    12 PE_consistent_debug_inherit()
+    13 serial_init()
+    14 kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF)
+
+So the pmap, the TTBR switch (with TTBR0 kept warm for bring-up), the serial
+probe and the kprintf initialisation all complete.  `noBootLog87` adds marks
+15-20 (`PE_create_console`, `PE_init_printf`, `cpu_machine_idle_init`,
+`PE_init_platform`, `ml_map_cpu_pio`, `cpu_timebase_init`) and it still stops
+at 14, so the next suspect is `kprintf()` itself or `PE_create_console()`;
+`noBootLog88` splits that with 21 (right after the kprintf) and 22 (right
+before `PE_create_console`).
+
+Workflow reminder: the patch must be re-exported after every work-tree edit
+(`tmp/export-patch.sh`), otherwise the next build silently drops it.
+
+Update (11-28c): the stop at mark 22 is `PE_create_console()`, not kprintf.
+The first thing that function does is `check_for_panic_log()`, which reads the
+head of the frame buffer through `PE_state.video.v_baseAddr` - a value
+`boot_args` supplies as a **physical** address.  Once the kernel pmap is live
+that address is not mapped as a VA, so the read faults.
+
+The fix keeps the kernel's own convention: map the frame buffer with
+`ml_io_map()` (the early-boot `io_map` path that grabs a kernel VA from
+`virtual_space_start` and maps it with block descriptors) and replace
+`PE_state.video.v_baseAddr` with the returned VA before `PE_create_console()`.
+Marks 23/24 bracket the mapping so the next photo shows whether the map itself
+succeeds (`noBootLog89`).
+
+Update (11-28d): `check_for_panic_log()` was the real blocker at mark 22/23.
+`pexpert/pexpert/arm64/KEBAB.h` inherited two defines from the BCM2837 header
+this port started from:
+
+    #define PLATFORM_PANIC_LOG_PADDR  0x3c0fc000
+    #define PLATFORM_PANIC_LOG_SIZE   16384
+
+0x3c0fc000 is a Raspberry Pi address.  With the define present the function
+takes the `ml_io_map_wcomb(PLATFORM_PANIC_LOG_PADDR, ...)` path, maps that
+(nonexistent) physical range, reads it and bzeroes it - a fault on kebab.  The
+defines are removed so the function uses the device tree's `/pram` node and
+returns early when it is absent (build 93).
+
+Also note the framebuffer convention: `initialize_screen()` only treats
+`PE_state.video.v_baseAddr` as a physical address when bit0 is set (the iBoot
+marker); with bit0 clear it is used as a kernel virtual address.  The kernel now
+sets bit0 so XNU maps the buffer itself with `ml_io_map_unmappable()` and the
+correct cache attributes.
+
+Update (11-28e): the video console is up.  With the panic-log address removed
+from `KEBAB.h` and from the device tree (`noBootLog94`) the panel shows **20**,
+which means
+
+    23 the framebuffer was handed over as a physical address (bit0 set)
+    15 PE_create_console()          -> video console created
+    16 PE_init_printf()             -> kprintf output enabled
+    17 cpu_machine_idle_init()
+    18 PE_init_platform(TRUE, ...)
+    19 ml_map_cpu_pio()
+    20 cpu_timebase_init()
+
+`check_for_panic_log()` was the blocker: the old framework injected `/pram`
+with a default base of 0x17F00000 for every board, and the kernel mapped and
+zeroed that range before the console existed.  The injection now only happens
+when the board configures `[adt] pram`, and `KEBAB.h` no longer defines
+`PLATFORM_PANIC_LOG_PADDR` (0x3c0fc000 came from the BCM2837 header).
+
+Marks 27/28 now bracket the `dram-base` / `dram-size` lookups and the stack
+guard setup right before `machine_startup()` (`noBootLog95`).
+
+Update (11-28f): the kernel is now well inside `kernel_bootstrap`.  The panel
+shows the mark number as a seven-segment figure (40x90 px, bottom of the
+screen), which removed all the stripe-counting guesswork.  Marks reached:
+
+    25 check_for_panic_log()          33 console_init()
+    26 PE_initialize_console()        34 stackshot_init()
+    27 dram-base / dram-size lookups  35 sched_init()
+    28 stack guard, before machine_   36 mac_policy_init()
+       startup()                     37 startup_initialize_upto(MACH_IPC)
+    29 machine_conf()                 38 PMAP_ACTIVATE_KERNEL
+    30 kernel_bootstrap() entry
+    31 vm_mem_bootstrap()
+    32 startup_initialize_upto(OSLOG)
+
+So the scheduler, MAC policy and Mach IPC are initialised and the kernel pmap
+is active.  Notes for the next session:
+
+* The kernel's own console text does not appear on the panel even though the
+  video console was created (mark 15) and `PE_init_printf` ran (mark 16); the
+  digits prove the frame buffer still takes writes.  Next experiment: force
+  `disableConsoleOutput = FALSE` and make sure `switch_to_serial_console()` was
+  not selected by `serial_init()`.
+* `kebab_bars()` still clears 8 MB per call; keep it for the early ladder only
+  and use `kebab_digit()` after the console exists.
+
+Update (11-28g, end of session): `kernel_bootstrap` runs to its last statement.
+`noBootLog99` shows **49**:
+
+    45 restartable_init()      48 exception_init()
+    46 workq_init()            49 kernel_thread_create()
+    47 turnstiles_init()       50 (after load_context - never reached by design)
+
+So the Mach subsystems, the exception handler and the bootstrap thread are all
+in place; `load_context(thread)` then switches to `kernel_bootstrap_thread`.
+Whether that switch and the IOKit bring-up inside the thread work is the next
+question, and the answer needs marks inside `kernel_bootstrap_thread`.
+
+Next session:
+
+1. Put `kebab_digit()` marks at the top of `kernel_bootstrap_thread` and around
+   `PE_init_iokit`, `IOKitInitialize`, `machine_lockdown` and the driver match
+   loop.
+2. The kernel console still prints nothing to the panel; force
+   `disableConsoleOutput = FALSE` and make sure the serial console was not
+   selected, so panics become readable instead of a frozen digit.
+3. Keep the habit: edit the work tree, run `tmp/export-patch.sh`, then build.
+
+Update (11-29): `kernel_bootstrap_thread` runs into the BSD stage.   Marks
+
+    51 thread entry            59 vm_commpage_text_init()
+    52 idle_thread_create()    60 mac_policy_initmach()
+    53 sched_startup()         61 OSKextRemoveKextBootstrap()
+    54 STARTUP_SUB_THREAD_CALL  62 machine_lockdown()
+    55 mapping_adjust()        63 PE_lockdown_iokit()
+    56 STARTUP_SUB_SYSCTL
+    57 PE_init_iokit()          -> the platform expert comes up
+    58 initialize_screen(kPEAcquireScreen)
+
+and the panel stops at **63**: `kperf_init_early()` hangs, because its first
+statement is `ml_wait_max_cpus()`, which never returns while only the boot CPU
+is online (the secondary CPUs are not started on this bring-up).  kperf is
+optional, so the call is skipped for now (build 102); mark 64 now sits right
+after where it was.
+
+Still open: the kernel's own console text never reaches the panel even after
+`initialize_screen(kPEAcquireScreen)`, although the frame buffer takes the
+digit writes.  Worth checking next: `console_is_serial()` /
+`switch_to_serial_console()` (serial_init() may have claimed the console) and
+the video console's `vc_initialize` path.
+
+Update (11-29b): `kperf_init_early()` was a hang, not a crash - it starts with
+`ml_wait_max_cpus()`, which never returns while only the boot CPU is online.
+It is skipped now, and the next blocker turned out to be deliberate:
+`bsd_init()` began with
+
+    kebab_bsd_mark(16);
+    panic("KEBAB PANIC TEST");
+
+a leftover probe from the earlier bring-up.  It is removed (build 103), so the
+kernel now enters the BSD side for real.
+
+The BSD side had its own marker channel, `kebab_bsd_mark()`, which paints
+coloured bands through `kebab_fb_va` / `kebab_fb_band`.  Those globals are
+filled by the GIC stub and are zero here, so every BSD mark was dead.  They now
+call `kebab_digit()` instead (70 at bsd_init entry, 71 after `throttle_init`,
+72 after `dev_kmem_init`, 73 after `kauth_init`, 74 after the kernel proc is
+set up, 75 in the later root-mount path), which shows exactly how far the BSD
+initialisation gets.
+
+Update (11-29c): the BSD half of `bsd_init` is mapped with three-digit marks.
+Progress and the blockers found, in order:
+
+    70 bsd_init entry            84 bsd_bufferinit()
+    71 throttle_init()           85 IOKitInitializeTime()
+    72 dev_kmem_init()           86 vfsinit()
+    73 kauth_init()              88 mbinit()
+    74 kernel proc set up        89 audit_init()
+    76 process_name()            90 knote_init()
+    77 fdt_init()                91 aio_init()
+    78 mac_policy_initbsd()      92 (after pthread_init)
+    80 check_policy_init()       94 psem_cache_init()
+    81 proc_list_unlock()        97 (after the networking block)
+    82 proc_set_task()          102 memorystatus_init()
+    83 proc_update_creds_onproc()
+
+Blockers:
+
+* `pthread_init()` faults inside the libpthread kernel init (lock groups,
+  pthread hash, `thread_call_allocate`, sysctl oid).  Skipped for now; the
+  networking init (`nwk_wq_init`, `dlil_init`, `socketinit`, `domaininit`,
+  `skywalk_init`, `necp_init`, `netagent_init`) depends on it and is skipped
+  as well until pthreads work.
+* `sysctl_mib_init()` calls `ml_wait_max_cpus()` and hangs forever because the
+  secondary CPUs never come online on this bring-up - the same root cause as
+  the earlier `kperf_init_early()` hang.
+
+Warning from build 114: unblocking `ml_wait_max_cpus()` *globally* (calling
+`ml_set_max_cpus()` right after `ml_parse_cpu_topology()`) is wrong.  It lets
+SMP-dependent initialisers run before the secondary CPUs exist, the SoC
+hard-faults, and the phone drops into EDL/900E.  The fix is now local:
+`sysctl_mib_init()` uses `machine_info.max_cpus` without waiting, and the
+global unlock is gone.
+
+Build 115 also adds a console probe right after
+`initialize_screen(NULL, kPEAcquireScreen)`:
+
+    kprintf("KEBAB CONSOLE PROBE via kprintf\n");
+    vcputc_options('K', true);
+
+If the K appears but the kprintf text does not, the console ring buffer or
+`disableConsoleOutput` is at fault; if neither appears, `vcputc_options` is not
+reaching the frame buffer.  Knowing this makes the remaining panics readable
+instead of a blind digit chase.
+
+Update (11-29d): the missing kernel text is explained.  `vcputc_options()`
+only draws when `gc_initialized && gc_enabled`, and `initialize_screen()`
+computes
+
+    graphics_now = gc_graphics_boot && !gc_desire_text;
+    gc_enable(!graphics_now);
+
+`PE_create_console()` picks `kPEGraphicsMode` whenever
+`PE_state.video.v_display` is set, and that sets `gc_graphics_boot = TRUE`.  So
+`graphics_now` is TRUE, `gc_enable(FALSE)` runs, and every character is dropped
+- Apple draws the boot logo in that mode, not text.  The frame buffer still
+takes direct writes, which is why the digit markers always worked.
+
+Build 118 clears `PE_state.video.v_display` right before `PE_create_console()`,
+so the console takes `kPETextMode`, `gc_graphics_boot` stays FALSE and the video
+console draws the kernel log as text.  This should turn every future panic into
+a readable message instead of a frozen digit.
+
+Update (11-29e, session end): the console is readable and the kernel reaches
+IOKit platform matching.
+
+What the panel showed (noBootLog121, a photo):
+
+    panic: Unable to find driver for this platform: "ARMSTD"
+    @IOPlatformExpert.cpp:2292
+    Debugger called
+
+so IOKit's matching ran to completion and fell through to `IOPanicPlatform` -
+no platform expert driver claims this machine.  The name "ARMSTD" appears in
+neither the kernel binary nor the ADT, so it is produced at run time; finding
+who produces it is the first task next time.
+
+Fixed along the way:
+
+* The video console never drew text because `PE_create_console()` selected
+  `kPEGraphicsMode` (v_display was set), which sets `gc_graphics_boot` and makes
+  `initialize_screen()` call `gc_enable(FALSE)`.  Clearing
+  `PE_state.video.v_display` before the call switches it to `kPETextMode` and
+  the kernel log appears on the panel (build 118).  `v_scale` only scales the
+  Apple-logo progress art, never the font, so 2x did nothing for text.
+* `kebab_log_dump()` mirrors console output into a 14x45 ring and repaints it
+  with the XNU `iso_font` at 3x on a black panel; it runs from `panic()` and is
+  what made the message above readable (build 121).  Note: the big text draws
+  mirrored, so the glyph bit order in `kebab_bigtext_at()` still needs to be
+  flipped.
+* Calling that dump from every `kebab_digit()` (build 123) covered the small
+  console text without drawing anything useful, so it was reverted.
+* `sysctl_mib_init()` used `ml_wait_max_cpus()`, which never returns while only
+  the boot CPU is online; it now uses `real_ncpus` (build 118), and the boot
+  moved from mark 102 to 103.
+* `IOPanicPlatform::start()` now reports the missing driver and returns true
+  instead of panicking (build 122), so the next blocker becomes visible.
+
+Next session:
+
+1. Find where the platform nub name comes from (run-time, not in the binaries).
+2. Decide the platform expert strategy: a minimal in-tree `IOPlatformExpert`
+   subclass for this board, or making the ADT match Apple's AppleARMPlatform.
+3. The big-text dump should be triggered deliberately (a marker call or a panic)
+   and its glyph order fixed, so it stops covering the small console text.
+
+Update (11-30): BSD autoconfiguration starts.
+
+`noBootLog128` shows **108**, so `bsd_autoconf()` is entered (107), `kminit()`
+returns (108) and the boot stops in the `pseudo_inits` loop that follows, before
+`IOKitBSDInit()`:
+
+    bsd_autoconf()  -> 107 entered
+    kminit()        -> 108 returned
+    pseudo_inits[]  -> 109 never reached
+    IOKitBSDInit()  -> 110/111
+    setconf/IOFindBSDRoot -> 112/113
+
+The platform-expert gap is *not* blocking any more: build 122 turned
+`IOPanicPlatform::start()` from a panic into a report plus `return true`, and the
+boot now runs well past IOKit matching.
+
+The big-text log is still empty (`LOGEMPTY`) even though
+`kebab_log_putc()` is compiled into `video_console.o` and is called from
+`vcputc_options()`:
+
+    strings .../osfmk/DEVELOPMENT/video_console.o | grep kebab
+    kebab_log_putc
+
+so the characters that reach the panel do not come through any of
+`console_write_char()`, `console_write_unbuffered()` or `vcputc_options()`.
+Next time: instrument `kebab_log_putc()` itself (write a counter into the frame
+buffer directly) to prove whether it is ever entered, and if not, find the real
+output path - the visible small text is produced by something else.
+
+Also fixed today: the glyph order in `kebab_bigtext_at()` (iso_font is LSB-first,
+which is why the 121 dump read mirrored), and the console height experiment
+(v_height = 1200) was reverted because it broke the display.
+
+Update (11-30b, stopped mid-build): the printf capture is wired but not yet
+built.  `vprintf_internal()` in `osfmk/kern/printf.c` now mirrors the formatted
+line into the kebab log ring:
+
+    __doprnt(fmt, ap, console_printbuf_putc, &info_data, 16, TRUE);
+    kebab_log_puts(info_data.str);
+    kebab_log_putc('\n');
+
+That is the path that actually produces the text visible on the panel, which is
+why hooking `console_write_char`, `console_write_unbuffered` and
+`vcputc_options` all left the ring empty (`LOGEMPTY`).  The build was stopped on
+request before it finished, so the next session should build and flash it
+(nothing else changed since `noBootLog128`).
+
+Context from https://unixnu.com/porting/log-capture: the documented evidence
+paths are firmware Advanced Logger + QR export before handoff, then UART or
+framebuffer capture for XNU, then a persistent log region in storage with a
+Linux or recovery reader.  kebab has no UART, so framebuffer capture is the
+only handoff channel; the persistent reader would reuse `bsd/dev/kebab_ufs.c`
+once the root device works.  The device repo already carries an older binary
+framebuffer logger (`scripts/kebab-fb-log.c`, hooks `printf`/`vprintf`); its
+approach is what the source-level capture above adopts.
+
+Update (12-01): the on-panel log works and bsd_init moves again.
+
+The log pipeline was fine - the `LOGEMPTY` marker was a false alarm because
+`kebab_log_seen++` never made it into `kebab_log_putc()` (the edit's pattern did
+not match the `'\r'` line).  With the counter fixed (`noBootLog130`) the
+bottom-eight-line dump shows real text, and the photograph of `noBootLog131`
+reads:
+
+    using 15418 buffer headers and 9757 cluster IO buffer headers
+    IOService: not registry member at registerService
+    OSKext::register_subsystem_strings: ...
+    mbinit: done [64 MB total pool size, (64/0)]
+
+Captured through: `vprintf_internal()` mirrors the formatted line into the
+ring, and a first-call probe confirms characters arrive.  So the console chain
+that matters is `printf -> vprintf_internal` (the earlier hooks on
+`console_write_char`, `console_write_unbuffered` and `vcputc_options` were on
+paths this boot does not use).
+
+Progress with the pseudo-device table (marks 120..133, order from the generated
+`ioconf.c`):
+
+    0 pty_init        5 random_init     10 sdt_init    (skipped)
+    1 ptmx_init       6 dtrace_init   (skipped)  11 systrace_init
+    2 mdevinit        7 helper_init     12 fbt_init   (skipped)
+    3 bpf_init        8 lockstat_init   13 profile_init (skipped)
+    4 fsevents_init   9 lockprof_init
+
+`noBootLog131` stopped at **126** = `dtrace_init`.  The DTrace family
+(`dtrace_init`, `sdt_init`, `fbt_init`, `profile_init`) is skipped now
+(`noBootLog132`) and the boot advances to **127 = `helper_init`**, where it
+stops.  `helper_init` is the next target.
+
+Update (12-02): the pseudo-device loop completes and the DTrace fault is named.
+
+`noBootLog133`/`134` photos read:
+
+    KEBAB: pseudo[13] count=1 done
+    KEBAB: IOKitBSDInit enter
+    IOService: not registry member at registerService()
+    KEBAB: IOKitBSDInit returned 0
+    panic(cpu 0 caller 0xfffffff0073d320): Kernel data abort
+          at pc 0xfffffff00745300c, lr 0xfffffff007453140
+
+so `bsd_autoconf()` completes (marks 107..111), `IOKitBSDInit()` returns 0, and
+the fault is the *next* call in `bsd_init`: `dtrace_postinit()`.  The PC/LR fall
+inside `_dtrace_vcanload()` and `_dtrace_speculation_discard()` with `far: 0`,
+i.e. a NULL dereference in the DTrace interpreter - expected, because
+`dtrace_init()` itself is skipped (it hangs) and so the interpreter state it
+needs was never created.
+
+Build 135 skips `dtrace_postinit()` as well.  Its result is not yet known: the
+panel showed no marker digit at the bottom, so the next session should look at
+the screen again (the log dump may hold a new panic, or the console may not be
+reaching the marker path).
+
+Status of the DTrace family in this port: `dtrace_init`, `helper_init`,
+`lockstat_init`, `lockprof_init`, `sdt_init`, `systrace_init`, `fbt_init`,
+`profile_init` (pseudo indices 6..13) and now `dtrace_postinit()` are all
+skipped.  Re-enabling them needs a working DTrace core, which in turn needs the
+timer/interrupt plumbing that is still missing.
+
+Update (12-03): bsd_autoconf completes and the fault after it is bracketed.
+
+`noBootLog136` (photographed) reads
+
+    KEBAB: IOKitBSDInit enter
+    IOService: not registry member at registerService()
+    KEBAB: IOKitBSDInit returned 0
+    KEBAB: bsd_autoconf returned
+    panic(cpu 0 caller 0xfffffff0073d320): Kernel data abort
+          at pc 0xfffffff00745304c, lr 0xfffffff007453140
+
+So `bsd_autoconf()` (marks 107..111) is complete and the data abort follows it.
+`ether_family_init()` needed `dlil_init()` and is now disabled together with the
+whole networking tail of `bsd_init` (cfil/pkt_mnglr/utun/ipsec/netsrc/nstat/
+mptcp/rvi/if_redirect/kctl_test/net_init_run), all of which depend on the
+`dlil`/`socket`/`domain` initialisers that this bring-up skips (build 138).
+
+The faulting PC/LR still resolve into `_dtrace_vcanload` (0x7453044..0x7453158)
+with `pc` at +8 and `lr` inside the same function, and the prelinked kernel's
+`__TEXT vmaddr` is 0xfffffff007004000, so the symbol mapping is valid: the abort
+really happens inside DTrace code even though `dtrace_postinit()` is skipped.
+That is the open question for the next session.
+
+To answer it without guessing, build 139 prints one line per statement after
+`bsd_autoconf`:
+
+    KEBAB: mark105 (post dtrace_postinit)
+    KEBAB: mark106 (post ether_family_init)
+    KEBAB: mark114 (post networking block)
+    KEBAB: inittodr enter / returned
+    KEBAB: setconf enter / returned
+
+The last line before the abort names the statement.  A photograph of
+`noBootLog139` is pending.
+
+Update (12-03b, from the `noBootLog139` photograph): the abort sits between two
+traces.  The panel reads
+
+    KEBAB: IOKitBSDInit returned 0
+    KEBAB: bsd_autoconf returned
+    KEBAB: mark105 (post dtrace_postinit)
+    panic(cpu 0 caller 0xfffffff0073d320): Kernel data abort at pc ...
+
+`mark106` never prints, and the only code executed between those two traces is
+
+    { kebab_digit(106); }
+
+because `bsd_init_kprintf()` is an empty macro at `DEBUG_BSDINIT 0` and
+`ether_family_init()` is commented out.  So the next experiment is to replace
+every marker in that tail with a printf-only trace (no frame buffer write):
+`kebab_digit()` itself is then the suspect, most likely because writing
+0x9C000000 directly is no longer valid by this point in the boot (the identity
+mapping established by the bootstrap tables may no longer cover the panel).
+
+This also explains why the faulting PC kept looking like `_dtrace_vcanload`:
+the data abort is reported for a store, and the recorded PC/LR did not match the
+marker code we expected, so the address attribution needs to be revisited once
+the digits are out of the way.
+
+Update (12-04): BSD init reaches the root-device path and the UFS controller
+answers.  With every networking/DTrace init skipped the trace tail of
+`noBootLog141` reads
+
+    KEBAB: mark104
+    KEBAB: mark105
+    KEBAB: mark105b (post loopattach/gif/pflog)
+    KEBAB: mark106
+    KEBAB: mark114
+    KEBAB: inittodr enter / returned
+    KEBAB: mark115
+    KEBAB: setconf enter
+    KEBAB: mark112
+
+so `bsd_autoconf`, `inittodr` and `setconf` all run and `IOFindBSDRoot` is
+entered.  The first blocker there was the device tree: the ADT carried no
+`/kebab-ufs` node.
+
+Root cause: schema v2 boards build the ADT with the framework's
+`devicetree.generate()` from the board DTS, not with the device repo's
+`make-kebab-adt.py`, so the node the latter creates never existed.  It is now
+injected by `generate()` when the board sets `[adt] kebab_ufs_base` /
+`kebab_ufs_size` (both added to board.toml), packed as two little-endian 64-bit
+cells because `kebab_ufs.c` memcpy()s the property.  Verified: the payload ADT
+now contains `kebab-ufs`.
+
+With the node in place (`noBootLog142b`) the UFS host controller responds:
+
+    KEBAB UFS: mapping 0x1d84000 size 0x30000
+    KEBAB UFS: mapped at 0xfffffffbf55fc000
+    KEBAB UFS: VER 0x300 CAP 0x1587031f HCE 0x1 HCS 0x1
+
+`HCE`/`HCS` are both set, so ABL left the controller running.  The 1 MiB bounce
+buffer made `kmem_alloc_contig()` the next suspect; it was reduced to 64 KiB and
+the allocation now succeeds:
+
+    KEBAB UFS: kmem_alloc_contig 81920 bytes align 0x3fff max_pnum 0x0
+    KEBAB UFS: kmem_alloc_contig -> 0x0 dma 0xf1...
+
+A data abort follows immediately, so the next step is inside the
+`pmap_find_phys()`/contiguity-check block that runs after the allocation; build
+144 adds a trace around each of those statements (built but not yet flashed when
+the session stopped).
+
+Update (12-05): the UFS DMA path is reached but touching the controller this way
+hard-faults the SoC.
+
+Progress on `noBootLog144` (photographed):
+
+    KEBAB UFS: VER 0x300 CAP 0x1587031f HCE 0x1
+    KEBAB UFS: kmem_alloc_contig 81920 bytes align 0x3fff max_pnum 0x0
+    KEBAB UFS: kmem_alloc_contig -> 0x0 dma 0xf1...
+
+then a data abort before the contiguity check.  `CAP_64AS` (bit 24) is set in
+CAP, so the 32-bit DMA limit was not the problem: the alignment test failed
+because this kernel runs 4 KiB pages, so `kmem_alloc_contig()` only guarantees a
+16 KiB aligned *virtual* address while the physical address stays 4 KiB aligned.
+
+Two changes followed:
+
+* allocate `DMA_SIZE + 16 KiB` and slide the window up to the next 16 KiB
+  physical boundary (build 145);
+* drop the virtual-address part of the alignment check, since only the physical
+  address reaches the controller (build 146).
+
+Build 146 produced a black screen and the phone dropped into EDL/900E, i.e. a
+hard fault rather than a kernel panic.  Likely causes, to investigate next:
+
+1. the bootloader may leave the UFS SMMU/IOMMU enabled, so our physical DMA
+   addresses are not what the controller sees;
+2. the controller is already running (`HCE=1`, `HCS=1`) and is written to
+   without halting it first.
+
+The device needs a stock `boot_a` (or an MSM/QFIL flash) to come back.
+
+Update (12-05b): three UFS takeover strategies, all of them end in EDL.
+
+With `/kebab-ufs` in the ADT the host answers (`VER 0x300 CAP 0x1587031f
+HCE 0x1 HCS 0x101`) and the DMA window is aligned (4 KiB pages mean the
+physical run has to be slid to a 16 KiB boundary; only the physical address
+matters).  Then:
+
+1. **Program while running** (`noBootLog146`): writing UTRLRSR/UTRLBA on a
+   running host dropped the SoC into EDL.
+2. **Halt, program, restart** (`noBootLog153`): `HCE=0` works and `HCS` reads
+   back 0, but `HCE=1` never comes back and the boot hangs there.
+3. **Adopt the firmware's list** (`noBootLog154`): mapping the UTRLBA the
+   firmware installed works (`adopt ready`), but ringing the doorbell with our
+   UTRD hard-faults the SoC.  Clearing the UTRD CT bit (bit 24 - the reference
+   driver writes `0x10000000 | DD`, this driver had `... | (1 << 24)`, which
+   made the host parse the UCD as a task-management UPIU) did not change the
+   result (`noBootLog155`).
+
+Key facts gathered along the way:
+
+* `bsd/vfs/vfs_subr.c`: `bdevvp()` panics when the bdevsw entry is missing; the
+  four panics now return errors, so a missing root device prints
+  `bdevvp: open failed ...` and `vfs_mountroot` returns, letting bsd_init retry
+  instead of panicking.
+* `vfs_mountroot` is reached (`KEBAB: vfs_mountroot enter rootdev 0x6000000`)
+  and fails on the missing block device, as expected without a UFS root.
+* On kona the UFS stream is *unmatched* in the apps-SMMU (the only valid SMR
+  belongs to the display, 0x820/0x402), so its DMA is physical and the SMMU must
+  not be touched - see the reference driver `drivers/Sm8250Ufs/NativeUfs.cpp` in
+  github.com/ye3912/unixnu-oneplus-8-pro.  That repository (OnePlus 8 Pro,
+  SM8250, same iPadOS 17.7.11 profile) is the working sibling port; its root is
+  an APFS **Data ramdisk** matched by `root_match_volume_uuid`, and
+  github.com/ye3912/apfs builds that seed from the public IPSW in Actions.
+
+Because the first DMA faults even with a correct UTRD, driving this controller
+needs the cold-start sequence (clocks, PHY tables, link startup, ICE) that the
+reference driver implements in ~4800 lines.  The cheaper path to a running
+system is the 8 Pro's ramdisk root.
+
+Update (12-05c): the first UFS command still hard-faults, even with the DMA
+window fixed.
+
+Established along the way:
+
+* `bdevvp()` no longer panics on a missing bdevsw entry; bsd_init now prints
+  `root mount failed 3 times (errno 19), stopping here` and stays on that screen
+  instead of scrolling or panicking.
+* `kmem_alloc_contig()` with `max_pnum = atop(4 GiB)` finds no free run at this
+  point: `vm_page_find_contiguous(max=24, low=1048576)` scans one page and
+  yields nothing, so the low 4 GiB is effectively full (our window starts around
+  2.5 GiB and the kernel, zones and boot buffers occupy it).
+* Allocating anywhere puts the buffer at 0x20bd1c000 (8.4 GiB); submitting a
+  command with that address hard-faults the SoC, and 8.4 GiB is above the range
+  the reference port uses.
+* The last attempt allocated a *16 KiB* command block (UTRL page, UCD page and
+  an 8 KiB bounce buffer) below 4 GiB and pointed the UTRD/UCD/data at it.  The
+  panel went black, i.e. the command still faults the bus.
+
+So the remaining difference from the working port is not the UTRD format, the
+command type bit or the address window.  The reference port for this exact
+device is github.com/GFander/UniXNU-kebab - 8 cores, real UFS + APFS + encrypted
+Data, SpringBoard, GPU - but it is a **16 KiB page** kernel with iOS 16.7.16
+userland, built on its own Mu-Silicium tree and a `xnu-8796` patch series
+(`patches/xnu-8796-kebab/0070-kebab-ufs-driver.patch` is the same takeover code
+we have).  Continuing this 4 KiB / iPadOS 17.7.11 fork means reproducing their
+whole hardware layer; the alternative is to adopt their base and adapt it.
+
+Decision (12-05, end of session): continue on this 4 KiB / iPadOS 17.7.11
+branch (option B) rather than adopting the sibling repository.
+
+The remaining work is the hardware layer the working port already has, in this
+order of value:
+
+1. **UFS command DMA.** The controller answers, can be halted, and accepts an
+   adopted list, yet the first command still hard-faults the bus.  The reference
+   driver that works on this device is
+   `patches/xnu-8796-kebab/0070-kebab-ufs-driver.patch` in
+   github.com/GFander/UniXNU-kebab (16 KiB pages, own Mu-Silicium tree).  Compare
+   the parts this fork does not have: UIC error acknowledgement, the ICE/session
+   state around the data path, and the XPU/NoC view of the buffer's physical
+   range.  Everything else (UTRD layout, CT bit, takeover order, list adoption,
+   alignment) has been checked against it already.
+2. **A low DRAM carveout.** The low 4 GiB has no free contiguous run at bsd_init
+   (`vm_page_find_contiguous(max=24, low=1048576)` scans a single page), so the
+   working low-memory command block could not be placed.  A reserved region
+   described in the ADT (as the reference port does for its windows) would make
+   the placement deterministic.
+3. **Display and USB console.** The sibling port has a working CDC-ACM kernel
+   console, which would replace photographs entirely; that needs the USB device
+   controller side of this SoC.
+
+Until (1) is solved the port stops in the root-mount loop, which is now graceful
+and readable:
+`KEBAB: root mount failed 3 times (errno 19), stopping here`.
+`noBootLog158` is the last image that reaches that state safely; `noBootLog159`
+(16 KiB low command block) black-screens and should not be reflashed.
+
+Update (12-06): the UFS hard faults are explained by where the request list lives.
+
+The four earlier failures (write while running, halt/restart, adopt the
+firmware's list with our UTRD, high DMA with the corrected CT bit) now have one
+cause.  Reading slot 0 of the list the firmware left behind
+(`REG_UTRLBA`) returns
+
+    slot0 dw0 0xafafafaf dw2 0xafafafaf ucd 0xafafafafafafafaf
+
+i.e. XNU's freed-memory poison.  DarwinBoot's transfer-list buffer was freed and
+reused by the kernel long before `bsd_init`, so:
+
+* the controller's own UTRLBA points at memory that no longer holds a request
+  list, and ringing that doorbell makes it fetch `0xafafafaf` as a UTRD - with
+  the CT bit set (task management) and a poison UCD address, which is exactly a
+  DMA to an unmapped address: external abort, SoC into EDL;
+* replacing the list (`UTRLBA <- our buffer`) while the host runs leaves the
+  controller with an inconsistent state;
+* halting first works (`HCE=0`, `HCS` reads back 0) but restarting does not
+  (`HCE=1` never sets `HCS.DP`), because halting also drops the link/PHY state
+  the firmware had set up.
+
+So the blocks are ordered, and none of them is the DMA address:
+
+1. the firmware's list is unusable (freed), so the driver must own the list, and
+2. the host cannot be restarted without re-initialising clocks and PHY.
+
+That is exactly why the working port for this device carries a cold-start
+driver (`drivers/Sm8250Ufs/NativeUfs.cpp` in github.com/ye3912/unixnu-oneplus-8-pro,
+and the `xnu-8796` series in github.com/GFander/UniXNU-kebab): their comment says
+the stock ShengUfs "assumes firmware brought the link up, which this boot chain
+does not".
+
+Next: implement the cold start for this board - power/GDSC, the UFS clock roots
+in GCC, the PHY tables, link startup - then re-run the takeover and TUR.  The
+probing aids stay in place: `noBootLog164` prints the slot-0 poison without
+submitting anything and is safe to flash.
+
+Update (12-06b): the takeover works; the first command does not, and the address
+range is not the reason.
+
+`noBootLog165` reached `KEBAB UFS: takeover done` - installing **both** list
+bases is what the host needs:
+
+    ufs_wr(REG_UTRLBA,  list_lo);   ufs_wr(REG_UTRLBAU,  list_hi);
+    ufs_wr(REG_UTMRLBA, tm_lo);     ufs_wr(REG_UTMRLBAU, tm_hi);   /* 0x70/0x74 */
+    ufs_wr(REG_UTRLRSR, 1);
+
+The task-management base had never been programmed before, so the earlier
+"program while running" attempt left the host without a valid UTMRBA.
+
+`noBootLog166` added per-command tracing and shows the failure precisely:
+
+    KEBAB UFS: takeover done
+    KEBAB UFS: ring tag 0 cdb 00 len 0      <- UTRD built, doorbell about to ring
+    (black, EDL)
+
+So the first doorbell is what kills the SoC, and the following attempts ruled
+out the address:
+
+* high window (8.4 GiB, `noBootLog163`): fault;
+* any-window with the DRAM clamp removed (`noBootLog168`): allocation failed,
+  `vm_page_find_contiguous(max=10, low=1572864)` finds nothing below 6 GiB;
+* 1 GiB owned window so that every byte of kernel memory is in [3 GiB, 4 GiB)
+  (`noBootLog169`): still black.
+
+`gDramBase` is 0xC0000000 and `/chosen` reports 3 GiB, but a 40 KiB allocation
+at 8.4 GiB succeeded and zeroed without faulting, so the real DRAM is larger and
+the `/chosen` numbers describe the payload window, not the memory the kernel
+runs in.
+
+Conclusion: the host cannot fetch a descriptor from memory this kernel
+allocated, at any address it can reach.  The remaining explanations are the
+access-control layers a cold start would program - XPU/permission for the UFS
+master, or the ICE/session state of the data path - and both need the cold-start
+sequence (clocks, PHY, link, ICE) that the working sibling port implements.
+
+State left behind: `board.toml` is back to `owned_memory_size = "0xC0000000"`
+(the configuration that boots), the driver keeps the takeover and command
+tracing, `dram_end = 0` so the allocation is unconstrained again, and
+`noBootLog169` should not be reflashed.
+
+Update (12-06c): the USB console lands on the same wall as UFS.
+
+The DWC3 CDC-ACM console from the sibling port is now in this tree
+(`bsd/dev/kebab_usb.c`, registered in `bsd/conf/files`, started from
+`bsd_init` behind `kebabusb=1`, and every `printf` line is mirrored into its log
+ring from `osfcn/kern/printf.c`).  Two things were needed to build it: the file
+must be staged by `export-patch.sh` (`git add -N`) or the work tree reset drops
+it, and `kdp_serial_panic_reenter()` (from the reference KDP patch) has to be
+neutralised.
+
+Behaviour on the device:
+
+* `noBootLog173`: `KEBAB: mark105` and `KEBAB: usb start` print, then nothing -
+  no `usb start returned`, and the host never sees a CDC-ACM port;
+* `noBootLog174` (which paints the log ring big and spins after the call):
+  the dump never appears either, so `kebab_usb_start()` does not return.
+
+`kebab_usb_start()` gated on the boot argument did print in 173, so the argument
+arrives; the driver then blocks inside its own bring-up - the register accesses
+to DWC3 (0x0a600000) or QSCRATCH (0x0a6f8800).
+
+That is consistent with UFS: this boot chain does not hand the kernel a powered
+and clocked peripheral.  The sibling port can restart DWC3 because its boot
+chain leaves it "powered, clocked, in device mode and halted"; ours does not.
+
+The shared dependency is now clear:
+
+    GCC clock controller + GDSC power domains
+        -> UFS cold start (host reset, PHY tables, link startup)
+        -> DWC3 init (controller reset, event buffer, endpoints)
+
+So the clock/power layer is the single piece that unlocks both peripherals, and
+it is also what the reference drivers spend most of their code on
+(`powerGdsc`, `enableBranch`, `forceRcgRoot` in Sm8250Ufs; the same helpers in
+the 8 Pro port).
+
+Booting stays usable: without `kebabusb=1` the kernel reaches the mount loop and
+stops there with the summary painted.
+
+Images: `noBootLog173`/`174` carry the USB code; `noBootLog168` is the last image
+whose UFS path reaches `takeover done` and then faults on the first doorbell.
+
+Update (12-06d): clock state measured, and un-gating the branches is not enough.
+
+`noBootLog177` read the GCC block (offsets from `gcc-kona.c` via
+`drivers/Sm8250Ufs/Sm8250Facts.h`):
+
+    KEBAB GCC: gdsc 0xf822f000        bit31=1 -> UFS PHY power domain is ON
+    KEBAB GCC: branch axi      0x00000221   bit0=1 enabled
+    KEBAB GCC: branch ahb      0x00000001
+    KEBAB GCC: branch unipro   0x00000221
+    ... all nine branches enabled
+    KEBAB GCC: root axi_rcg    0x80000000   bit31 -> ROOT OFF
+    KEBAB GCC: root ice_rcg    0x80000000
+    KEBAB GCC: root unipro_rcg 0x80000000
+    KEBAB GCC: root phy_aux_rcg 0x80000000
+
+So the power domain is on and the branches read enabled, but all four RCG roots
+are stopped.
+
+`noBootLog178` tried the full sequence (power, branches, then forcing each root
+through the `clk_rcg2` handshake).  The kernel stops at the first root write
+(`0x77024`) - no further output - so the RCG block cannot be touched from here.
+
+`noBootLog179` then followed the reference `adoptStage` exactly: keep the four
+DMA-relevant branches on by clearing the hardware gate bit (bit 1) and do not
+touch the roots.  That is the fix the reference documents - "the descriptor
+fetch can still wait on a gated clock and the doorbell then never completes" -
+and this port reproduces the measurement:
+
+    KEBAB GCC: keep axi       0x00000221 -> 0x00000201
+    KEBAB GCC: keep aggre_axi 0x00000001 -> 0x00000001
+    KEBAB GCC: keep unipro    0x00000221 -> 0x00000201
+    KEBAB GCC: keep ice_core  0x00000221 -> 0x00000201
+    KEBAB GCC: enable done
+    KEBAB UFS: takeover done
+    KEBAB UFS: ring tag 0 cdb 00 len 0
+    (black, EDL)
+
+The DMA buffer is real DRAM: `raw pa 0x206d20000` = 8.7 GiB, inside the
+3..15 GiB the kernel actually owns, so the target address exists.  With power
+on, the branches un-gated and both list bases installed, the first doorbell
+still faults the bus.
+
+What is left: the two access-control layers that a full cold start programs -
+
+* the UFS ICE block at 0x01d90000 (is a keyslot enabled for the LUN, and does
+  it constrain which memory the controller may touch?),
+* the XPU/NoC permissions of the UFS master (which DRAM ranges it may read).
+
+Both need register access to blocks this port has not mapped yet, and both are
+what the reference driver inspects before it touches a request list.
+
+Update (12-06e): ICE ruled out, RCG update handshake stalls, branch clocks do
+report running.
+
+`noBootLog180` dumped the UFS ICE block (0x01d90000, 32 words): every register
+reads 0x00000000, so no keyslot is armed and inline crypto cannot be what
+rejects the DMA.
+
+The same build instrumented the root forcing.  Writing ROOT_EN stores and reads
+back correctly:
+
+    KEBAB GCC: root 0x77024 read 0x80000000
+    KEBAB GCC: root 0x77024 wrote 0x80000002, now 0x80000002
+    KEBAB GCC: root 0x77024 still-off (0x80000002)
+
+`noBootLog181` added the full `clk_rcg2` handshake (CFG, ROOT_EN, UPDATE, wait
+for UPDATE to clear, release ROOT_EN).  With CFG reading 0x00010103 the sequence
+reaches
+
+    KEBAB GCC: root 0x77024 cmd 0x80000000 cfg 0x00010103
+    KEBAB GCC: root 0x77024 root_en cmd 0x80000002
+    KEBAB GCC: root 0x77024 update cmd 0x80000003
+
+and then the kernel stops: reading the RCG register after UPDATE is raised never
+returns.  Root forcing is therefore not usable from this boot state, and the
+same stall explains the silent stop in `noBootLog178`.
+
+Useful correction: the branch registers read 0x00000221, i.e. bit 31 (CLK_OFF)
+is clear, so the branches are not hardware-gated and are delivering whatever
+their root produces.  Those roots read ROOT_OFF, but the reference port's adopt
+path - the one that works - does not touch them either, and never reports a
+stall there.
+
+Where that leaves the port: power on, ICE off, both list bases installed, DMA in
+real DRAM at 0x206d20000, branch clocks ungated, and the first doorbell still
+faults the bus.  The one layer not yet inspected is the XPU/NoC permission of
+the UFS master, which has no documented register map in the material at hand.
+
+Images: `noBootLog179` (adopt path, ring then black), `noBootLog180` (ICE dump),
+`noBootLog181` (RCG update, stalls).  Safe fallbacks: `noBootLog168` or any image
+with `kebabgcc=0`.
+
+Update (12-06f, end of session): the helper-thread ring produced no output.
+
+`noBootLog183` builds the TUR in slot 0, starts a kernel thread whose only job
+is `ufs_wr(REG_UTRLDBR, 1)`, and from the main thread waits 20 ms and then dumps
+the apps-SMMU state (SCR0, SGFSR, SGFSYNR0/1, S2CR0) at 0x15000000 - the same
+diagnostic the reference driver calls its "level 13".  On the device not even
+`KEBAB RING: helper started` appears, so the SoC is gone before or during the
+first print, i.e. the stall is not a wedged helper thread but the interconnect
+itself.
+
+State at the end of 12-06:
+
+* power domain on (`gdsc 0xf822f000`), nine branches enabled, branch CLK_OFF
+  clear, ICE block entirely zero (no keyslot), both list bases installed,
+  `takeover done` reached, DMA inside real DRAM (`0x206d20000`), and the first
+  doorbell still faults the bus;
+* root forcing is not available: setting UPDATE never returns when the RCG
+  register is read back (`noBootLog181`);
+* USB CDC-ACM builds and starts but its bring-up blocks (no clock/power from this
+  boot chain) - `noBootLog173` shows `KEBAB: usb start` and nothing after it.
+
+Next avenues, in order of expected value:
+
+1. Get the boot chain to hand over a powered, clocked UFS block the way the
+   sibling port's does - that is a DarwinBoot/payload change, not a kernel one.
+2. Read the XPU/BCM permission registers for the UFS master; no register map is
+   available in the material at hand, so this needs the vendor kernel source.
+3. Move the port onto the working sibling repository (16 KiB pages, iOS 16.7.16),
+   where UFS, display and touch already work on this exact device.
+
+Recovery: the device falls into EDL after each ring attempt; hold power for 15 s,
+boot to FASTBOOT with vol-up + vol-down + power, then
+`fastboot flash boot_a <stock boot image>` or an MSM/QFIL restore.
+
+Update (12-07): the first doorbell takes the whole interconnect down, not just a
+helper thread.
+
+The ring probe (`kebabring=1`) builds the TUR in slot 0, starts a kernel thread
+whose only action is the doorbell store, waits 20 ms in the main thread and then
+reads the apps-SMMU.  Results:
+
+* `noBootLog184`: `KEBAB RING: helper started, waiting` is the last line.  The
+  probe then printed `done`/DBR/IS - i.e. it read the UFS block - and that read
+  is what killed the main thread.
+* `noBootLog185` removed every UFS access after the ring and reads only the SMMU
+  (0x15000000, a different bridge): still black, EDL.
+
+So the rejection is not local to the controller: the doorbell makes the UFS
+master issue a fetch that the NoC/XPU refuses, and the failing access wedges the
+bus the whole SoC shares.
+
+Also confirmed from the firmware side: `docs/patches/mu-silicium-kebab.patch`
+disables `QcomPkg/Drivers/UFSDxe` ("vendor driver hangs/asserts"), so the only
+component that ever brought UFS up is **ABL**.  ABL keeps its own descriptors and
+its own XPU windows; nothing in our chain re-programs them for the memory XNU
+owns, and XNU's window starts at 0xC0000000 (3 GiB) while the controller's
+DMA is happily used by ABL below that.
+
+Consequences for the port:
+
+* the kernel cannot make this controller DMA into its own memory, at any address
+  it can allocate (measured: 8.4 and 8.7 GiB, and a 1 GiB owned window at
+  3-4 GiB - all fault);
+* root forcing, ICE and SMMU inspection are all dead ends from XNU's side;
+* what is missing is firmware-side ownership of UFS (clocks, PHY, ICE and the
+  XPU resource group for the UFS master), which the working kebab port does in
+  its own Mu-Silicium tree.
+
+Options, in order of likelihood of success:
+
+1. Bring UFS up in our firmware (UEFI/DarwinBoot) the way the reference does,
+   instead of relying on ABL's leftovers.
+2. Adopt the working sibling repository for this device (16 KiB pages, iOS
+   16.7.16, UFS + display + touch already validated).
+3. Keep this 4 KiB / iPadOS branch as a kernel-side research vehicle and accept
+   that storage is blocked until (1) happens.
+
+Recovery after each ring test: hold power 15 s, vol-up + vol-down + power for
+FASTBOOT, then flash a stock `boot_a` or restore with MSM/QFIL.
+
+Update (12-07b): firmware takeover tried, kernel cold start tried, both stop on
+the same clock root.
+
+**Firmware.** `UFSDxe` was re-enabled in
+`Platforms/OnePlus/kebabPkg/Include/DXE.inc` (it had been disabled as
+"hangs/asserts") and the firmware rebuilt: the image grows by 24 KiB and the boot
+gets past DXE without an assert, but the kernel still faults on the first
+doorbell, so the vendor driver is failing quietly ("EnableUfsIOC = 1" and
+"UfsSmmuConfigForOtherBootDev = 1" are already set in the kebab configuration
+map).  No block device appears.
+
+**Kernel cold start.** `kebab_ufs_cold_start()` now implements the reference
+sequence with the PHY tables generated directly from
+`drivers/Sm8250Ufs/Sm8250Facts.h` (76 rate-A writes, 45 second-lane writes), and
+runs behind `kebabcold=1`:
+
+1. GDSC power on, nine branch clocks ungated -> both print and read back;
+2. BCR pulse (GCC 0x77000): **stalls the SoC** (`noBootLog188`), so it is now
+   opt-in via `kebabbcr=1`;
+3. with the pulse skipped (`noBootLog189`) the sequence reaches
+   `KEBAB COLD: phy calibrate`, then stalls on the first PHY register write.
+
+That last stall is consistent with the measurement in `noBootLog177`: the PHY
+aux root (`0x770a0`) reads ROOT_OFF, so the PHY block has no clock and every
+access to 0x01d87000 wedges the bus.  The roots cannot be started from here
+either - raising UPDATE never returns (`noBootLog181`).
+
+So every route to the controller (adopt ABL's host, halt and reprogram, adopt
+its list, cold start, firmware driver) ends at the same place: the UFS/PHY clock
+roots are stopped and this kernel cannot start them.
+
+What that leaves:
+
+* the clock roots are presumably started by firmware that survived on other
+  boards - the reference port's Mu-Silicium tree is not published, and the
+  vendor `UFSDxe` in ours fails quietly;
+* the vendor kernel clock driver (`gcc-kona.c`) votes for these roots through
+  the RPMh/RPM resource layer, which this port has no driver for.  Bringing up
+  RPMh (or writing the roots by a path that does not stall) is the next real
+  piece of work.
+
+Images: `noBootLog186`/`187` (firmware with UFSDxe), `noBootLog188` (BCR stall),
+`noBootLog189` (PHY stall).  Safe fallbacks: `noBootLog168`, or any image built
+with `kebabcold=0`.
+
+Update (12-07c): the firmware log now reaches the kernel, and it shows that the
+vendor UFS driver never runs.
+
+The `KebabFwLog` ring from the working port is integrated into this Mu-Silicium
+tree:
+
+* `Silicon/Silicium/SiliciumPkg/Include/KebabFwLog.h`
+* `Drivers/KebabFwLogDxe` (reserves 0xF44C0000, 64 pages, magic 'KFLG')
+* registered in `kebab.dsc` `[Components]` and `kebab.fdf` `[FV.FvMain]` before
+  `Include/DXE.inc`
+* `FrameBufferSerialPortLib.c` appends every rendered byte (the static
+  `KebabFwLogAppend` above)
+* the region is declared `Reserv` in `kebabPkg/Library/MemoryMapLib` as
+  "Kebab FwLog" - without that descriptor the DXE allocator clashes with the
+  range and the boot stops at "MMU Init"
+
+The kernel reads it back behind `kebabfwlog=1` (head of the ring plus a keyword
+sweep; `noBootLog192` printed only the tail, which is all `NOTIFY` lines).
+
+`noBootLog193` shows the firmware transcript:
+
+    FWK| [KFLG] reserved F44C0000 size 3FFF0, log starts here
+    FWH| Loading driver at ... SecurityStubDxe.efi
+    FWH| Loading driver at ... QcomPkgDxe.efi
+    FWH| PlatformPeiUpdateCallbackType7: Failed to get OCR speeds! Status = Aborted
+    FWH| [KebabRamDisk] entry, payload at 9FF00000
+    FWH| [KebabRamDisk] MBR: start 2048 sectors, 131072 size 0x6057440
+    FWH| [KebabRamDisk] block device installed: Success
+    FWH| Loading driver at ... SetupBrowser.efi
+    FWH| Error: Image at 0x0008B7B4C000 start failed: 00000000000001
+    FWK| Error: Image at 0x0008B7B4C000 start failed: 00000000000001
+
+Two facts follow:
+
+1. **No UFSDxe message appears at all** - not even its own banner.  The single
+   "start failed" line is the driver failing in its entry point, so the vendor
+   stack never configures clocks, PHY, ICE or the SMMU window.  Disabling it and
+   re-enabling it changes nothing else: ABL remains the only component that ever
+   brought UFS up.
+2. Our payload ramdisk path works (`KebabRamDisk` installs a block device and a
+   FAT filesystem), so the firmware's own storage plumbing is fine.
+
+That closes the firmware avenue as well: the vendor driver cannot initialise UFS
+on this board, and this kernel cannot start the stopped clock roots.
+
+Where the port stands:
+
+* kernel: reaches the mount loop, gracefully reports the missing root device;
+  UFS writes wedge the NoC on the first doorbell;
+* firmware: boots, keeps a readable log, installs a ramdisk, but UFS is only ever
+  initialised by ABL, whose XPU/clock state XNU cannot reuse;
+* observability is now good: `kebabfwlog=1` exports the DXE transcript.
+
+Remaining honest options: adopt the working sibling repository (validated UFS,
+display, touch on this device), or write a firmware UFS bring-up from the vendor
+kernel's clock/PHY program - the latter is what the reference port's own
+Mu-Silicium tree does, and it is not published.
+
+Update (12-07d, end of session): firmware log infrastructure works; the RPMh
+interface dump is not captured yet.
+
+What is in place and verified:
+
+* `KebabFwLog` ring (0xF44C0000, 64 pages, 'KFLG') is built into our firmware,
+  the framebuffer serial library appends every rendered byte, the region is
+  reserved in `MemoryMapLib`, and `kebabfwlog=1` exports it to the panel from
+  XNU (`noBootLog192`/`193`).
+* The reference `KebabRpmhProbeDxe` is integrated too: `noBootLog194` logs
+  `KRP: probe armed: t5 in 5 s, eod on EndOfDxe`, so the probe runs and its
+  DEBUG output reaches the ring.
+* The firmware transcript shows the vendor `UFSDxe` failing in its entry point
+  (`Error: Image at ... start failed: 00000000000001`) with no message of its
+  own, and our payload ramdisk installing cleanly
+  (`[KebabRamDisk] block device installed: Success`).
+
+The missing piece for the RPMh work is the probe's own dump: it fires on a 5 s
+timer and again at EndOfDxe, which is later than XNU's first read of the ring.
+`kebabfwlog` now reads the ring a second time from the mount-failure path and
+paints it big, but that path is only reached when UFS is skipped
+(`kebabskipufs=1`), and the last two attempts did not reach it - one because
+`kebabcold=1` was still armed (the cold start stalls at the PHY), the next with
+the argument removed because the adopt path rings the doorbell and wedges the
+bus.  `noBootLog199` (`kebabskipufs=1`, no cold start) was expected to reach it;
+the panel reading was inconclusive.
+
+Next session, in order:
+
+1. Confirm `noBootLog199` reaches `KEBAB UFS: skipped by kebabskipufs` and then
+   the big-text firmware-log view; if not, check that the argument reaches the
+   kernel (`strings` the payload, or print it in `kebab_ufs_init`).
+2. Read the `KRP: t5 ... iface=0x...` dump from that view.  `RpmhDxe` ships as a
+   vendor binary in the FV (`CB29F4D1-...RpmhDxe`), so the interface has to be
+   called through the pointer the probe reports, not through a header.
+3. With the interface known, vote the UFS clock resources on from firmware (the
+   vendor kernel's clock driver does this through RPMh), then let XNU adopt a
+   host whose roots are running - the state the working sibling port boots in.
+
+Update (12-07e): SMMU and GPLL0 measured; the RCG roots are the only anomaly
+left.
+
+Read-only inventory from `noBootLog200` (apps-SMMU 0x15000000) and
+`noBootLog201` (GCC 0x000..0x040):
+
+    KEBAB SMMU: idr0 0x490817e7 idr1 0x00000014  sgfsr 0x00000000
+    KEBAB SMMU: sid 0x0e0 smr 0x00000000 s2cr 0x00000000 (valid 0)
+    KEBAB SMMU: sid 0x4e0 smr 0x00000000 s2cr 0x00000000 (valid 0)
+    KEBAB SMMU: sid 0x080 smr 0x84002661 s2cr 0x80000039 (valid 1 type 1)
+    KEBAB SMMU: sid 0x060 smr 0x00000000 s2cr 0x802000ff (valid 0)
+
+    KEBAB GCC: gdsc 0xf822f000
+    KEBAB GCC: pll0[0x000] 0x01000034
+    KEBAB GCC: pll0[0x010] 0x00000005      (bit0 = lock detected)
+    KEBAB GCC: pll0[0x018] 0x00485699
+    KEBAB GCC: pll0[0x01c] 0x00002261
+
+Interpretation:
+
+* the two SIDs the upstream DTS gives the UFS node (0x0e0, 0x4e0) are **not
+  programmed** in the live SMMU, so the host is an unmatched stream: its DMA is
+  physical, and a fault there would be recorded - `sgfsr` is 0.  The SMMU is not
+  the reason the doorbell wedges the bus.
+* GPLL0 reports lock (status bit 0), so the PLL that feeds the AXI/ICE/UniPro
+  roots is running.
+
+With power (GDSC PWR_ON), nine ungated branches, a locked GPLL0, no ICE keyslot
+and no SMMU match, the only remaining anomaly is that the four UFS RCG roots
+stay in ROOT_OFF and the RCG `UPDATE` handshake never returns (the register read
+after UPDATE hangs the bus).  That is exactly the layer the task book flags as
+second priority: parent clocks / RPMh votes, and the RCG programming sequence
+itself.
+
+Next experiments, cheapest first:
+
+1. Read the CFG of each root and decode SRC_SEL/SRC_DIV against the parent map of
+   `gcc-sm8250.c`, then set a known-good parent (BI_TCXO for phy_aux, GPLL0 main
+   for axi/ice/unipro) *before* raising UPDATE.
+2. Only raise UPDATE after that, and use a single read with a pre-armed timer
+   rather than a polling loop, so a stalled read is distinguishable from a
+   timeout.
+3. If UPDATE still stalls, treat the RCG block as unusable from XNU and move the
+   clock programming into firmware, where the vendor UEFI/RPMh path exists.
+
+Update (12-08): **the UFS clock roots are running.** Firmware-side clock
+programming works where the kernel's does not.
+
+`KebabUfsClockDxe` (new DXE driver in the Mu-Silicium tree) runs the same
+sequence XNU cannot: GDSC power, nine branch clocks, then for each of the four
+RCG roots `CFG.SRC_SEL`, `CMD.ROOT_EN`, `CMD.UPDATE` - and deliberately **no
+read-back after UPDATE**, because that read is what wedges the bus from XNU.
+
+`noBootLog203` logs:
+
+    FWH| Loading driver ... KebabUfsClockDxe.efi
+    FWH| [KUFSCLK] gdsc before f822f000 / after f822f000
+    FWH| [KUFSCLK] branch 77010 221 -> 221 ... (all nine)
+    FWH| [KUFSCLK] rcg 77024 before cmd 0 cfg 100103
+    FWH| [KUFSCLK] rcg 77024 cfg <- 100103 (sel 1)
+    FWH| [KUFSCLK] rcg 7706c before cmd 0 cfg 103
+    FWH| [KUFSCLK] rcg 77084 before cmd 0 cfg 100103
+    FWH| [KUFSCLK] rcg 770a0 before cmd 0 cfg 0
+    FWH| [KUFSCLK] done, no read-back after UPDATE
+
+and then, from XNU:
+
+    KEBAB GCC: root axi_rcg 0x00000002
+
+0x00000002 is ROOT_EN set with ROOT_OFF clear: **the AXI root is running**, where
+every earlier image read 0x80000000.  Two things follow:
+
+1. the RCG block is reachable and programmable - just not from XNU, where any
+   UPDATE is followed by an unreadable register;
+2. in UEFI the roots already read `cmd 0` (not ROOT_OFF), so something between
+   DXE and XNU (ExitBootServices or DarwinBoot) leaves them stopped; the driver
+   now starts them again at DXE time and they survive into the kernel.
+
+`noBootLog205` re-enabled the UFS commands against that state: the takeover
+still succeeds and the first doorbell still wedges the SoC.  So the clock root
+was necessary but not sufficient - what remains is the data path itself
+(NoC/BCM vote for the UFS master, or XPU), which is the next layer the task book
+lists.
+
+Until that is solved the safe images are the ones with `kebabskipufs=1`
+(`noBootLog204`), which reaches the mount loop and shows the firmware log.
+
+Update (12-08b): RPMh is reachable from firmware, but only as a binary interface.
+
+`KebabRpmhDumpDxe` (firmware) locates the RPMh protocol and halts so one
+photograph carries the answer.  Note: `ConOut` does not exist while DXE drivers
+dispatch, so the dump goes through `DEBUG()` (which reaches the framebuffer
+serial port and the KFLG ring); printing with `gST->ConOut` produced nothing.
+
+Result on the device:
+
+    [KRPM] locate
+    [KRPM] status   0x0000000000000000
+    [KRPM] iface    0x00000000b2f9b0d8
+    ...
+
+so the protocol is present and `LocateProtocol` succeeds.  There is however **no
+header for it anywhere in the tree** (`grep -r e1d0b573` finds only this port's
+own files): the vendor `RpmhDxe` ships as a binary inside the FV, and the GUID
+itself had to be taken from the reference probe, which derived it from the
+binary.  Calling the interface therefore needs the vtable layout to be
+reconstructed from the image - the next real piece of work if the NoC/BCM vote
+turns out to be what blocks the UFS data path.
+
+Session state:
+
+* UFS clock roots are started by firmware and survive into XNU (`root axi_rcg`
+  reads 0x00000002), the first real breakthrough after days of work;
+* the first doorbell still wedges the interconnect, so the remaining layer is the
+  data path: NoC/BCM bandwidth vote for the UFS master, or XPU permissions;
+* safe image: `noBootLog204` (`kebabskipufs=1`) reaches the mount loop;
+* diagnostic images: `noBootLog203`/`206`/`207` (firmware clock driver and RPMh
+  dump) - 207 halts in DXE on purpose.
+
+Update (12-09): the RPMh protocol interface is mapped out.
+
+`KebabRpmhDumpDxe` (prints through DEBUG, then halts) produced:
+
+    [KRPM] status    0x0000000000000000
+    [KRPM] iface     0x00000000b2f9b0d8
+    [KRPM] word      0x00000000b2f9a001   <- word[0], low bit set
+    [KRPM] word      0x00000000b2f8d5a4
+    [KRPM] word      0x00000000b2f8d5bc
+    [KRPM] word      0x00000000b2f8d5f8
+    [KRPM] word      0x00000000b2f8d634
+    [KRPM] word      0x00000000b2f8d678
+    [KRPM] word      0x00000000b2f8d6bc
+    [KRPM] word      0x00000000b2f8d700
+    [KRPM] halted, photograph this screen
+
+`RpmhDxe` therefore loads at 0xb2f80000 and publishes a table whose entries sit
+at RVAs 0xd5a4, 0xd5bc, 0xd5f8, 0xd634, 0xd678, 0xd6bc and 0xd700 - inside the
+binary's `.text` (mapped at VA 0x1000, size 0xd000, so RVA 0xd5a4 is valid).
+Disassembling those wrappers is the next step for any NoC/BCM vote.
+For completeness, a scan of the PE's `.data` also finds a 24-entry pointer array
+at `.data+0x0e0`, which is presumably the driver's own internal dispatch table.
+
+Also measured in the same boot (all from the firmware transcript):
+
+    [KUFSCLK] gdsc before/after f822f000
+    [KUFSCLK] branch 77010 221 -> 221  (and the other eight)
+    [KUFSCLK] rcg 77024 before cmd 0 cfg 100103 / cfg <- 100103 (sel 1)
+    [KUFSCLK] rcg 7706c before cmd 0 cfg 103 / cfg <- 103 (sel 1)
+    [KUFSCLK] rcg 77084 before cmd 0 cfg 100103 / cfg <- 100103 (sel 1)
+    [KUFSCLK] rcg 770a0 before cmd 0 cfg 0 / cfg <- 0 (sel 0)
+    [KUFSCLK] done, no read-back after UPDATE
+
+A reserved low-memory DMA window for UFS was also added and validated:
+`{"Kebab UFS DMA", 0x93000000, 0x10000}` in `MemoryMapLib` (the first attempt at
+0x90000000 overlapped `PIL Reserved`, which spans 0x8BF00000..0x92400000 and
+the firmware refused to boot with a clear message).  `kebablowdma=1` makes the
+kernel use that window instead of `kmem_alloc_contig`, so a DMA placed below the
+kernel window can finally be tested with the clock roots running.
+
+Update (12-10): firmware clock roots plus a firmware-reserved DMA window - the
+first abort is now the kernel's own bookkeeping, not the bus.
+
+Build chain that made it this far:
+
+* `noBootLog203`: `KebabUfsClockDxe` starts the four UFS RCG roots at DXE; XNU
+  then reads `root axi_rcg 0x00000002` (ROOT_EN set, ROOT_OFF clear).
+* `noBootLog207`/`208`: `KebabRpmhDumpDxe` printed the RPMh protocol interface
+  (`status 0`, `iface 0xb2f9b0d8`, seven table words) and halted on purpose; it
+  had to be removed again because the halt stops the boot before XNU
+  (`noBootLog209` looked "stuck in UEFI" for that reason).
+* `{"Kebab UFS DMA", 0x93000000, 0x10000}` in `MemoryMapLib` reserves a low
+  window; the first attempt at 0x90000000 overlapped `PIL Reserved`
+  (0x8BF00000..0x92400000) and the firmware refused to boot, which was a clean
+  diagnostic.
+* `kebablowdma=1` makes the driver use that window instead of
+  `kmem_alloc_contig`.
+
+Three kernel-side faults surfaced in sequence, all inside `kebab_ufs_init`
+(symbolised from the panic PC/LR) and all caused by treating firmware DRAM as if
+it were a kernel allocation:
+
+1. `noBootLog210`: data abort in the contiguity check - `pmap_find_phys` knows
+   nothing about the reserved window.  Fixed by skipping the walk when
+   `su.firmware_dma` is set.
+2. `noBootLog211`: data abort right after the skip - `dma_sync()` runs
+   `dc civac` on a mapping that `ml_io_map` created as device memory, which
+   faults.  Fixed by returning early from `dma_sync` for the reserved window
+   (it is uncached, so no maintenance is needed).
+3. `noBootLog212`: still a data abort at pc 0xfffffff007475ef0,
+   lr 0xfffffff007475a98 - both inside `kebab_ufs_init`, i.e. the next thing the
+   takeover does with that window.  This is where the session stopped.
+
+State: the low-DMA path gets further than anything before (no EDL, no bus wedge -
+the SoC survives and reports a normal kernel data abort), and the remaining issue
+is the driver's own handling of a device-mapped DMA window.  Next step is to stop
+using `ml_io_map` for it: reserve the window in the ADT and let XNU map it as
+normal cached memory, or keep the window but move the descriptor access behind a
+uncached-safe accessor.
+
+Update (12-11): the takeover now runs end to end on the firmware-reserved DMA
+window; the first doorbell still wedges the SoC.
+
+`kebab_ufs_init` was rewritten because every failure since 12-10 traced back to
+the same structural mistake: the low-DMA path had been inserted with a `goto`
+that skipped the host mapping, so `su.regs` stayed NULL and the first register
+read faulted at address 0.  The function is now laid out as: probes -> skip
+bail-out -> ADT lookup and host mapping -> VER/CAP check -> DMA window choice ->
+alignment check -> optional contiguity walk -> takeover.
+
+Two device-mapped-memory bugs surfaced while getting there, both real:
+
+* `bzero()` on the `ml_io_map` window can emit `dc zva`, which faults on device
+  memory - replaced by `kebab_dma_zero()`, an explicit volatile word loop for the
+  firmware window;
+* `dma_sync()`'s `dc civac` has the same problem - it returns early when
+  `su.firmware_dma` is set (the mapping is uncached, so nothing is needed).
+
+`noBootLog213` then shows the complete takeover:
+
+    KEBAB UFS: mapping 0x1d84000 size 0x30000 / mapped at 0xfffffff700000000
+    KEBAB UFS: VER 0x300 CAP 0x1587031f HCE 0x1 HCS 0x101
+    KEBAB UFS: low DMA at 0x93000000 (firmware reserved)
+    KEBAB UFS: firmware DMA window, skipping the pmap walk
+    KEBAB UFS: DMA PA 0x93000000 size 0x6000
+    KEBAB UFS: lists stopped RSR 0x0 TRSR 0x0
+    KEBAB UFS: install UTRLBA 0x93000000 UTMRBA 0x93003000
+    KEBAB UFS: readback UTRLBA 0x93000000 UTMRBA 0x93003000
+    KEBAB UFS: start lists
+    KEBAB UFS: takeover done
+
+and `noBootLog214` gets past the command setup to `ring tag 0`, after which the
+SoC drops into EDL again.
+
+So with the clock roots running, both list bases installed and read back, the
+DMA window inside firmware-reserved DRAM below the kernel window, no ICE keyslot
+and no SMMU translation, the first doorbell still takes the interconnect down.
+Every layer this port can check by itself now passes; what remains is the
+access-control layer for the UFS master (XPU/NoC), which has no documented
+register map in the material at hand - the same conclusion the task book reached
+as its seventh priority.
+
+Safe images: `noBootLog204` (kebabskipufs=1).  Diagnostic: `noBootLog213`.
+
+Update (12-11b): SMMU bypass for the UFS streams changes nothing.
+
+`kebabsmmu=1` programmes the two UFS stream entries as `S2CR.TYPE = 0b10`
+(bypass) and makes `SMR` match the SID, leaving the display's entry at 0x080
+alone, then reports SCR0, both S2CR/SMR pairs and SGFSR before the takeover.
+`noBootLog215` still drops into EDL after `ring tag 0`.
+
+The exclusion list is now complete for everything this port can reach:
+
+    clock roots      started by firmware, read back as 0x00000002 in XNU
+    GDSC             PWR_ON
+    branch clocks    nine enabled, CLK_OFF clear
+    ICE              all registers zero, no keyslot
+    apps-SMMU        UFS SIDs unmatched; explicit bypass changes nothing
+    DMA window       firmware-reserved 0x93000000 below the kernel window
+    request lists    UTRLBA/UTMRBA installed and read back identically
+    host             takeover and list start both succeed
+
+Only the UFS master's access-control layer (XPU/NoC) is left, and no register
+map for it exists in the material at hand (`grep -ri xpu` over the vendor
+binaries and the reference drivers yields nothing beyond the note that a fault
+there is indistinguishable from an SMMU fault without the global fault status -
+which we read, and it is 0).
+
+What would move this forward:
+
+1. a kona XPU/BCM register map, or the vendor kernel's `xpu`/`bcm` driver, to
+   grant the UFS master the DRAM range XNU owns;
+2. or the working sibling repository, where this layer is already solved.
+
+Images: `noBootLog213` (full takeover, panics in the command path before the
+dc-zva fix), `noBootLog214` (reaches `ring tag 0`, then EDL), `noBootLog215`
+(SMMU bypass, same outcome).  Safe: `noBootLog204`.
+
+Update (12-11c): the host reports a fatal error before the first doorbell - the
+v2 task book's HCS decode was the right lead.
+
+Two real bugs fixed from that review:
+
+1. `UTMRLRSR` was left at 0.  The takeover stops both lists and only restarted
+   `UTRLRSR`, so `HCS.UTMRLRDY` could never set; both are now restarted.
+2. the readiness check now decodes HCS bit by bit and gives up (without ringing)
+   if the lists are not ready.
+
+`noBootLog217` (with `kebabnoring=1`, so the doorbell is not written at all):
+
+    KEBAB UFS: takeover HCE 0x1 HCS 0x11f IS 0x400 RSR 0x1 TRSR 0x0 DBR 0x0 TDBR 0x0
+    KEBAB UFS: lists stopped RSR 0x0 TRSR 0x0
+    KEBAB UFS: install UTRLBA 0x93000000 UTMRBA 0x93003000
+    KEBAB UFS: readback UTRLBA 0x93000000 UTMRBA 0x93003000
+    KEBAB UFS: start lists
+    KEBAB UFS: HCS 0x0000011f dp 1 utrlrdy 1 utmrrdy 1 uicrdy 1 err 0x1 pwr 1
+    KEBAB UFS: takeover done
+    KEBAB UFS: MARK_A ring tag 0 cdb 00 len 0
+    KEBAB UFS: MARK_skip noring=1, descriptor built, not ringing
+    KEBAB UFS: root unavailable: 5; continuing without it
+
+So with both run-stop registers set the host is fully ready for the first time
+(`utrlrdy`, `utmrrdy`, `uicrdy` all 1) **and its error field reads 0** (confirmed
+by re-reading the panel; an earlier note here said bit 4 was set, which was a
+misread).  `IS` still has 0x400 pending, which the driver's write-1-to-clear
+handles.
+
+The descriptor is also built the way the v2 task book expects: `DW0`
+UFS_STORAGE with DD=0 for a TUR, `DW2` = OCS sentinel 0x0f, UCD at base+0x1000
+with the command UPIU at +0, the response area at +0x200 and the PRDT at +0x400
+(`DW6` = 0x00800080, `DW7` offset 256 dwords, length 0).
+
+What is left is the doorbell store itself: `MARK_A` prints and `MARK_B` never
+does, so either the MMIO write to `UTRLDBR` does not retire or the controller's
+fetch that it triggers wedges the interconnect before the write completes - the
+two cases Test 4 of the task book is meant to separate.  The next run should
+write an ordinary UFS register (e.g. `IE`) immediately before the doorbell and
+print a marker after it, which shows whether plain stores to this block still
+complete at that moment.
+
+Images: `noBootLog217` is the diagnostic build (no doorbell, reaches the mount
+loop).  Safe: `noBootLog204`.
+
+### 2026-12-12 — build 218, first TEST UNIT READY
+
+The last visible line in `IMG_20261212_093222.jpg` is `MARK_PI plain IE store retired`.
+The IE write, its barriers and the IE readback returned. The photo shows no
+`MARK_B`. In 218 that line evaluates DBR and IS reads before printing, and
+`ufs_wr` includes a barrier after the write. The photo alone cannot separate
+the doorbell write, its barrier, the two reads, or a concurrent DMA failure.
+
+Code review found that the old SMMU probe indexed the stream match registers by
+SID and the optional write changed the low bits of S2CR. Those observations do
+not establish a stream match or a bypass. Also, for this zero-length TUR the
+driver clears DW7 and only sets it inside the data-transfer branch, so DW7 is
+already zero.
+
+Build 219 keeps the firmware's stream configuration, reads only global SMMU
+status, and adds panel markers around the first doorbell and readbacks. The
+expected order is `MARK_PI`, `MARK_PRE`, `MARK_WR`, `MARK_DBR`, `MARK_B`,
+then `MARK_C`. The WR line follows the existing write and its trailing barrier.
+
+The phone's live DTB reserves [0x91b00000, 0x94000000) for
+`pil_adsp_region@91b00000` with `no-map`. The old 64 KiB UFS window at
+0x93000000 lies entirely inside that range. Build 219 removes that driver
+path and uses kernel-allocated, physically contiguous RAM. The firmware map
+still reserves the old address. The UFS driver does not use that reservation.
+
+The 8 KiB bounce buffer needs one PRDT entry for a data transfer. The old
+capacity calculation truncated to zero. Rounding up includes the entry in the
+UCD clear and cache synchronization. TUR has zero transfer length and does
+not use a PRDT entry. Several things changed between 218 and 219, so a changed
+boot result alone cannot establish which change caused it.
+
+Build 219 was packed with the live DTB (9,994,240 bytes) and flashed to boot_a on 2fec8ba6. Fastboot reported OKAY for writing and rebooting. Panel output and UFS command completion are pending.
+
+### 2026-12-13 — the PHY locks and the link comes up (from firmware)
+
+Four kernel-only attempts settled what XNU can and cannot do to this UFS PHY, and the
+answer moved the PHY bring-up into firmware.
+
+Vendor reference for this exact SoC: OnePlus OSS
+`android_kernel_oneplus_sm8250` / `SM8250_R_11.0`, files
+`drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4.{c,h}` and `drivers/scsi/ufs/ufs-qcom.{c,h}`.
+Two facts came out of comparing them with `kebab_ufs.c`:
+
+* every PHY register offset and **both calibration tables match the vendor entry for
+  entry** (76 + 45 writes, checked by resolving the symbolic offsets), so the tables
+  were never the problem;
+* `ufs_qcom_power_up_sequence()` runs inside
+  `ufs_qcom_hce_enable_notify(PRE_CHANGE)`, i.e. with the host controller already
+  stopped (`HCE=0`), and the three lane symbol clocks are only enabled afterwards
+  (`ufs_qcom_enable_lane_clks`, because their source is the PHY PLL).
+
+What each image then showed:
+
+| image | change | result |
+|---|---|---|
+| 241-A | CFG1.PHY_SOFT_RESET as a vendor-style pulse (assert, 200 us, deassert) | prints `cfg1 before 0x…` and then nothing: **a store to REG_UFS_CFG1 never retires from XNU** once the QSERDES PLL is reset |
+| 242-A | never assert CFG1; PHY window only; stop when the PCS is not ready | `cfg1 entry 0x81c0052c bit1 0` — the PHY reset is **already released** at boot; tables and SerDes start complete; the first read of `phy+0x0d80` stalls |
+| 243-A | `HCE=0` before the PHY sequence, symbol clocks deferred, HCS probe after SerDes | `hce stop 0x1 -> 0x0` works, `hcs after serdes 0x0`, `0x0d80` still stalls |
+| 244-A | same kernel, `kebab238a=1` (skip the PCS check) | stalls right after `host reset`: after the SerDes start **even a CFG1 load** stalls |
+| **245-A** | **whole PHY bring-up in `KebabUfsClockDxe`** (CFG1 pulse, 76+45 tables, SerDes start, PCS poll, QUNIPRO), XNU runs the adopt path | **link up** |
+
+245-A, from the console:
+
+    KEBAB UFS: takeover HCE 0x1 HCS 0x01cf IS 0x400 RSR 0x1 TRSR 0x0 DBR 0x0 TDBR 0x0
+    KEBAB UFS: start lists
+    KEBAB UFS: HCS 0x000001cf dp 1 utrlrdy 1 utmrrdy 1 uicrdy 1 err 0x0 pwr 1
+    KEBAB UFS: MARK_234A linkstartup done i=1 IS 0x0 (was 0x0)
+    KEBAB UFS: MARK_231_PRE ringing slot 0      -> 900E (33 s into the boot)
+
+So the host is ready with **no error field**, UIC link startup returns with no UIC error,
+and the first doorbell still wedges the interconnect — the same data-path wall as
+`noBootLog231-S`/`232-B`/`233-A`, but this time with a live link. 246-A repeated it with
+the DMA moved into the firmware-reserved 0x94000000 window and crashed identically, so
+the DMA address is not the variable.
+
+Durable rules this leaves behind:
+
+* **XNU must not write `REG_UFS_CFG1`** (0x0dc): the store does not retire after the PLL
+  reset, and after the SerDes start even a load stalls. PHY soft reset and the QUNIPRO
+  select have to happen in firmware.
+* **`phy+0x0d80` (PCS_READY) cannot be used as a lock indicator from XNU**: the read
+  stalls the bus. Use the controller state (HCS ready bits, UIC link startup status)
+  instead.
+* the firmware path works: `SiliciumPkg/Drivers/KebabUfsClockDxe/KebabUfsClockDxe.c` now
+  carries `KebabUfsPhyBringUp()` with the tables inlined and logs `[KUFSPHY]` lines. It
+  runs the PHY sequence on **every** boot, so older kernel images now boot against an
+  already-initialised PHY.
+
+Safe image with the link up and no doorbell: `noBootLog247-S` (firmware PHY, adopt path,
+`kebab234a=1`, no `kebab231s`).  It reaches the mount loop with `HCS err=0`.
+
+Next candidates for the data path, in order: program the vendor's UniPro core clock
+attributes (`DME_VS_CORE_CLK_CTRL`, `PA_VS_CORE_CLK_40NS_CYCLES`) and
+`PA_LOCAL_TX_LCC_ENABLE = 0` before link startup (all of them DME writes, so they can go
+into the same firmware driver), and only then go back to the XPU/NoC/BCM layer, which
+still has no register map.
+
+### 2026-12-13 evening — DME is not available, and the data path is the only gate
+
+After 245-A proved the link can come up, four more images chased the doorbell wedge
+through the UniPro/DME layer.  All four closed it off:
+
+| image | change | result |
+|---|---|---|
+| 246-A | DMA in the firmware-reserved 0x94000000 window (below 4 GiB) | identical 900E at the first doorbell |
+| 248-A | DME_RESET + DME_ENABLE + three DME_GETs + `PA_LOCAL_TX_LCC_ENABLE = 0`, issued from the firmware DXE | kernel stops right after `MARK_230_TUR_LAYOUT_OK_NO_RING`, **before** its own UIC access: the DXE UIC command left the engine unusable |
+| 249-A | same but without DME_RESET/ENABLE (GETs + the LCC write only) | same stop, so *any* UIC command from DXE is fatal to the kernel's later UIC use |
+| 250-A | DME code moved into the kernel, right before the link startup (LCC write + three DME_GETs) | **panic** right at that point, `900E` 36 s in: UIC DME_GET/DME_SET (opcodes 0x01/0x02) wedge this controller, while DME_LINKSTARTUP (0x16) completes normally |
+
+The firmware log also settles the PHY question for good: `KebabUfsClockDxe` reports
+
+    [KUFSPHY] pcs raw 1 ready 1 at 0 ms
+
+i.e. the PCS reports ready on the **first** read, immediately after the SerDes start.
+The PHY is locked; XNU simply cannot read `phy+0x0d80` (that path stalls from the kernel,
+see 242-A/243-A).  So the PHY, the clocks, the reference clock and the link are all
+confirmed good, and the remaining failure is exactly the first descriptor fetch.
+
+State left behind: kernel DME code reverted, firmware keeps `KebabUfsPhyBringUp()`,
+`boot_a` = `noBootLog247-S` (firmware PHY + adopt path + link startup, no doorbell, reaches
+the mount loop, `HCS err=0`).
+
+What is left for the data path, in order of cost:
+
+1. find out *why* the fetch wedges: the store to `UTRLDBR` with a running list has never
+   retired.  A cheap next probe is to ring the **task management** doorbell (`UTMRLDBR`)
+   instead, which fetches a different descriptor through the same master: if it retires,
+   the UTRL path specifically is broken; if it also wedges, it is the master's DRAM
+   access;
+2. firmware-side `ufs_qcom_enable_hw_clk_gating()` and the UTP CGC bits
+   (`UTP_TASK_REQ_LIST`-side clock gating), which the vendor enables after link startup;
+3. only then the XPU/NoC/BCM layer, which still has no register map in the material at
+   hand.
+
+### 2026-12-13 late — what upstream does, and the one gap that is left
+
+Comparing with mainline (`drivers/ufs/host/ufs-qcom.c`, `arch/arm64/boot/dts/qcom/sm8250.dtsi`)
+turned up three things this port never does.  Two are now measured, one is left.
+
+1. **Interconnect (NoC/BCM) bandwidth vote — the remaining gap.**
+   `ufs_qcom_icc_init()` acquires the two paths the sm8250 DT names
+
+       interconnects = <&aggre1_noc MASTER_UFS_MEM 0 &mc_virt SLAVE_EBI_CH0 0>,
+                       <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_UFS_MEM_CFG 0>;
+       interconnect-names = "ufs-ddr", "cpu-ufs";
+
+   and calls `icc_set_bw()` with the **maximum** bandwidth *before* the controller and the
+   device are initialised (the driver comments that a minimal vote would do for
+   initialisation, but a max vote makes it faster).  The vote is re-programmed per gear.
+   This port has no RPMh/ICC capability at all, so the UFS master's DDR path is never
+   voted.  The firmware log even carries `failed to get DDR Speeds! Status = Aborted`,
+   i.e. the firmware cannot query DDR speeds either.
+
+2. **SMMU streams — measured, not the gate, but real.**
+   Upstream lists `iommus = <&apps_smmu 0x0e0 0>, <&apps_smmu 0x4e0 0>` for the UFS node.
+   Mu-Silicium's `KonaPkg/.../PlatformSec.c` instead calls
+
+       ArmSmmuDetach (MdpStreams = {0x820,0x821,0x822,0xC20,0xC21,0xC22}, ...);
+
+   and `ArmSmmuDetachAll()` sets `S2CR = FAULT` and clears `SMR.VALID` for every other
+   valid stream, so the UFS SIDs end up detached.  `KebabUfsClockDxe` now re-opens both as
+   **bypass** (`SMR = VALID | sid`, `S2CR = TYPE_BYPASS`), which the firmware log confirms:
+
+       [KUFSMMU] sid e0 slot 2 after smr 800000e0 s2cr 10000
+
+   The doorbell still wedges at `MARK_231_PRE` with that in place, so the SMMU detach is
+   not what stalls the descriptor fetch — but it had to be fixed anyway for XNU to DMA at
+   all, and it explains why nothing ever faulted (`sgfsr` stayed 0: a detached stream just
+   never completes).
+
+3. **UniPro/DME tuning — cannot be done here.**
+   Upstream clears `PA_LOCAL_TX_LCC_ENABLE` before link startup and programs
+   `DME_VS_CORE_CLK_CTRL` / `PA_VS_CORE_CLK_40NS_CYCLES` per gear.  248-A/249-A show that
+   UIC commands issued from the firmware DXE leave the engine unusable for the kernel, and
+   250-A shows `DME_GET`/`DME_SET` from the kernel panic outright; only
+   `DME_LINKSTARTUP` (0x16) completes.  This layer is therefore closed until the UIC
+   command path itself is understood.
+
+So the single remaining difference between this port and a working upstream stack is the
+`icc_set_bw("ufs-ddr", ...)` vote.  Doing it needs the RPMh BCM interface, which this
+project has already located but not called: `KebabRpmhProbeDxe` prints
+`status 0 / iface 0xb2f9b0d8` and the vtable RVAs `0xd5a4 0xd5bc 0xd5f8 0xd634 0xd678
+0xd6bc 0xd700`, and the vendor kernel's `icc-rpmh`/`bcm-voter` data holds the BCM node ids
+for `MASTER_UFS_MEM -> SLAVE_EBI_CH0`.  That is the next piece of work.

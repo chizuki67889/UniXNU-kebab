@@ -1,0 +1,26 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 8fe43b6..ba26c9d 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -346,6 +346,7 @@ void
+ arm_init(
+ 	boot_args       *args)
+ {
++	panic("KEBAB EARLY TEST");
+ 	unsigned int    maxmem;
+ 	uint32_t        memsize;
+ 	uint64_t        xmaxmem;
+diff --git a/pexpert/arm/pe_init.c b/pexpert/arm/pe_init.c
+index 433b6cd..46f847f 100644
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -438,7 +438,9 @@ PE_init_platform(boolean_t vm_initialized, void *args)
+ 		SecureDTInit(PE_state.deviceTreeHead, PE_state.deviceTreeSize);
+ 		pe_identify_machine(boot_args_ptr);
+ 	} else {
++		panic("KEBAB BEFORE GIC");
+ 		pe_arm_init_interrupts(args);
++		panic("KEBAB AFTER GIC");
+ 		pe_arm_init_debug(args);
+ 	}
+ 

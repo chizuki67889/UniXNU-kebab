@@ -27,3 +27,10 @@ KSTUB int  native_verified_block_volume_device(const char *a, int *b, char *c, u
 KSTUB int  native_ram_block_volume_seed(const char *a, int *b, char *c, unsigned long d,
                                         unsigned long *e, unsigned long *f, unsigned char *g)
 { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; return 0; }
+
+/*
+ * Newer ArmCpu revisions install a platform sleep hook through this data
+ * symbol (declared weak_import there).  The kebab kernel has no platform sleep
+ * path yet, so define it as a null pointer the component can fill in.
+ */
+KSTUB void (*arm64_platform_sleep_hook)(int boot_cpu);

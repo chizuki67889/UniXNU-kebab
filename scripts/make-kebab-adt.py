@@ -28,7 +28,8 @@ import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 
-DRAM_BASE = 0x80000000
+# The QEMU virt test overrides the DRAM base (its RAM starts at 0x40000000).
+DRAM_BASE = int(os.environ.get("KEBAB_ADT_DRAM_BASE", "0x80000000"), 0)
 ARMIO_BASE = 0x17000000          # APSS peripheral block containing the GIC
 ARMIO_SIZE = 0x08000000
 GIC_DIST = 0x17A00000
@@ -36,7 +37,9 @@ GIC_DIST_SIZE = 0x10000
 GIC_REDIST = 0x17A60000
 GIC_REDIST_SIZE = 0x100000
 GIC_REDIST_STRIDE = 0x20000      # 8 cores x 0x20000 == the 0x100000 range
-TIMEBASE = 19200000
+# QEMU TCG counts at 62.5 MHz; the QEMU profile rebuilds the kebab payload with
+# UNIXNU_QEMU_ACCEL=tcg so the same kernel can be exercised on QEMU virt.
+TIMEBASE = 62500000 if os.environ.get("UNIXNU_QEMU_ACCEL") == "tcg" else 19200000
 UFS_HC = 0x01D84000
 
 # SM8250 ("kona"): four Cortex-A55 little cores then four Cortex-A77 big cores,

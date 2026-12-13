@@ -1,0 +1,71 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+index 8fe43b6..52e0bb0 100644
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -610,8 +610,10 @@ arm_init(
+ 	kptimer_curcpu_up();
+ #endif /* KPERF */
+ 
+-	PE_init_cpu();
+-	fiq_context_init(TRUE);
++	/* KEBAB: PE_init_cpu (pe_init_fiq) is skipped entirely for now. */
++	/* PE_init_cpu(); */
++	/* KEBAB: fiq_context_init is skipped until the GIC/FIQ path is ready. */
++	/* fiq_context_init(TRUE); */
+ 
+ 
+ #if HIBERNATION
+diff --git a/pexpert/arm/hwtrace/hwtrace.c b/pexpert/arm/hwtrace/hwtrace.c
+index 3ba6b91..1bcdfd0 100644
+--- a/pexpert/arm/hwtrace/hwtrace.c
++++ b/pexpert/arm/hwtrace/hwtrace.c
+@@ -484,7 +484,9 @@ PE_init_cpu(void)
+ 	}
+ #endif  // DEVELOPMENT || DEBUG
+ 
++#ifndef KEBAB
+ 	pe_init_fiq();
++#endif
+ }
+ 
+ 
+diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
+index 3ad743f..e7c7d4d 100644
+--- a/pexpert/arm/pe_fiq.c
++++ b/pexpert/arm/pe_fiq.c
+@@ -79,6 +79,18 @@ pe_init_fiq()
+ 	if (!gicd_base) {
+ 		// Find GIC DT node
+ 		error = SecureDTLookupEntry(NULL, "/arm-io/gic", &entry);
++#ifdef KEBAB
++		if (error != kSuccess) {
++			/* The live kebab DT has no Apple arm-io/gic node. */
++			gicd_base = ml_io_map(0x17A00000, 0x10000);
++			gicr_base = ml_io_map(0x17A60000, 0x100000);
++			gicr_size = 0x100000;
++			if (gicd_base == 0 || gicr_base == 0) {
++				panic("%s: cannot map kebab GIC", __func__);
++			}
++			goto gic_ready;
++		}
++#endif
+ 		if (error != kSuccess) {
+ 			panic("%s: cannot find GIC node in DT", __func__);
+ 		}
+@@ -120,8 +132,16 @@ pe_init_fiq()
+ 		gicr_size = gicr_size_prop;
+ 	}
+ 
++gic_ready:;
++
+ 	// Find the redistributor for this processor
+ 	vm_offset_t gicr_pe_base = find_gicr_pe_base();
++	/* KEBAB: signal that the GICR redistributor was found. */
++	{
++		register unsigned long x0 __asm__("x0") = 0x84000009UL;
++		register unsigned long x1 __asm__("x1") = 0;
++		__asm__ volatile ("smc #0" : "+r"(x0) : "r"(x1) : "memory");
++	}
+ 
+ 	// Mark this PE to be awake
+ 	uint32_t gicr_waker = gicr_read32(GICR_WAKER);
