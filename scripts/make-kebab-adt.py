@@ -141,9 +141,9 @@ def main():
                         help='/chosen/memory-map RAMDisk placeholder for a scratch Data seed')
     parser.add_argument('--trust-cache', action='store_true',
                         help='Zeroed TrustCache sidecar handoff placeholder')
-    parser.add_argument('--product-file', type=Path,
-                        default=Path(__file__).resolve().parents[1] / 'configs/d22ap-product.json',
-                        help='real D22AP /product node as JSON (from ipsw dtree)')
+    parser.add_argument('--product-file', type=Path, default=None,
+                        help='real D22AP /product node as JSON, extracted from the donor IPSW '
+                             '(ipsw dtree); not committed to this repository')
     args = parser.parse_args()
 
     if (args.unique_chip_id is None) != (args.chip_id is None):

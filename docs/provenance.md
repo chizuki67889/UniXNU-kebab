@@ -22,7 +22,7 @@ path, source, SHA-256 (or `not published`) and consumer.
 | File | What it is | Why it is here |
 |---|---|---|
 | `dts/kebab.dts` | the board device tree this unit runs, decompiled from the phone's own DTB and edited for the port | the boot image must carry the phone's own tree: ABL refuses to hand the framebuffer over without `cont_splash_region@9c000000`. The file is hardware description (no executable code); vendor `qcom,`/`oplus,` properties are kept verbatim so the firmware and the ADT agree on addresses |
-| `scripts/kebab-xnu-symbols.txt` | XNU symbol **names** used to seed the first machine-config build | names only: no Apple code, no addresses from a binary |
+| the D22AP `/product` node (`--product-file`) | extracted from the donor IPSW's device tree, passed at build time | Apple product data is **not** committed: without the file the ADT emits a minimal OnePlus 8T product node, and its hash is recorded in `proprietary-files.txt` |
 
 Both files are inputs to a build step, not redistributions of a kernel or a
 firmware image.

@@ -25,3 +25,13 @@ live.dtb | adb pull /sys/firmware/fdt | 8ba6ed34b8396102eac4d95769c56317aece50cf
 Binaries/kebab/QcomPkg/Drivers/UsbInitDxe | xbl.img (UEFIReader) | not published | firmware only (USB not brought up)
 Binaries/kebab/QcomPkg/Drivers/UsbConfigDxe | xbl.img (UEFIReader) | not published | firmware only (USB not brought up)
 Binaries/kebab/QcomPkg/Drivers/UsbDeviceDxe | xbl.img (UEFIReader) | not published | firmware only (USB not brought up)
+
+# --- Apple product node (not committed) --------------------------------------
+# The emulated /product node used with --iphone-identity comes from the donor
+# IPSW's device tree, not from this repository:
+#   ipsw dtree <DeviceTree.j120ap.im4p> ...   # or the equivalent dtree dump
+# Save it as d22ap-product.json outside the tree and pass it with
+# scripts/make-kebab-adt.py --product-file <path>.  Without it the ADT gets a
+# minimal OnePlus 8T product node.
+# sha256 of the extraction used while developing this port:
+#   e4b47305a469e31bfe681c270567f67ae9d8ec0600b1f682b7510edfc880f79c
