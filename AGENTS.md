@@ -30,7 +30,8 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-k
 
 `scripts/package.sh --check` stops after deps, preflight and patches: it takes a
 minute and is the fastest way to tell whether pins, patches and configuration
-still resolve. There is no CI; builds run on the machine that owns the phone.
+still resolve. Builds run on the machine that owns the phone; the repository's
+only workflow is the official `Porting record` check.
 
 For a single stage on a prepared tree:
 

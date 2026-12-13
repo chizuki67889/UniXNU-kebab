@@ -85,11 +85,12 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-k
   that runs without a macOS host; it is the quickest way to confirm the
   configuration still resolves.
 
-There is no CI: the images are built on the machine that owns the phone. A
-clean rebuild takes about 40 minutes (the kernel step dominates); changing only
-boot arguments reuses everything and finishes in a few minutes. See the
-[packaging script](https://unixnu.com/porting/packaging) page for the fixed
-steps and the `board.toml` keys.
+Images are built on the machine that owns the phone, not in CI: a clean rebuild
+takes about 40 minutes (the kernel step dominates) and changing only boot
+arguments reuses everything and finishes in a few minutes. The one workflow this
+repository runs is the official `Porting record` check on push and pull request.
+See the [packaging script](https://unixnu.com/porting/packaging) page for the
+fixed steps and the `board.toml` keys.
 
 ## Boot image facts
 
