@@ -1,10 +1,13 @@
 name: package
 
-# Runs scripts/package.sh of this repository on a macOS runner with the
-# UniXNU and Mu-Silicium checkouts beside it, the sibling layout board.toml
-# names. The platform seed comes from the repository secret
-# UNIXNU_UNIQUE_CHIP_ID and is baked into the images, so the artifacts of one
-# run belong to one device alone: download them, then delete the run.
+# scripts/package.sh of this repository on a macOS runner, with the UniXNU and
+# uefi-kebab checkouts beside it, the sibling layout board.toml names. The
+# platform seed comes from the repository secret UNIXNU_UNIQUE_CHIP_ID and is
+# baked into the images, so the artifacts of one run belong to one device alone:
+# download them, then delete the run.
+#
+# Shape follows UniXNU-sheng's package workflow; kebab only boots iPadOS 17, so
+# the iPadOS 27 installation-seed inputs are not present.
 
 on:
   workflow_dispatch:
@@ -40,27 +43,53 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: chizuki67889/uefi-kebab
-          ref: 6b6d766a0d00
+          ref: d7ccb17e8f67abf598e5ef3e00f0a75dac65b5b6 # kebab platform package, UFS PHY bring-up, provenance NOTICE
           path: uefi-kebab
           submodules: recursive
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf
+          brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup blacktop/tap/ipsw
           {
+            echo "$HOME/.cargo/bin"
             echo "/opt/homebrew/opt/llvm/bin"
             echo "/opt/homebrew/opt/lld/bin"
-            echo "/opt/homebrew/opt/gnu-sed/libexec/gnubin"
+            echo "/opt/homebrew/opt/bison/bin"
           } >> "$GITHUB_PATH"
-      - name: inputs
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          # Fail fast, naming the tool, before forty minutes of build.
+          ok=1
+          for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool \
+                   mformat mcopy ipsw; do
+            command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+          done
+          for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+            [ -f "/opt/homebrew/opt/llvm/bin/$t" ] || [ -f "/opt/homebrew/opt/lld/bin/$t" ] || { echo "missing tool: $t"; ok=0; }
+          done
+          [ "$ok" = 1 ]
+      - name: platform seed
+        env:
+          seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo 'Set the repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
+            exit 1
+          fi
+      - name: package
+        working-directory: device
         env:
           UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+          GITHUB_TOKEN: ${{ github.token }}
+          OS_PROFILE: ${{ inputs.os }}
         run: |
-          test -n "$UNIXNU_UNIQUE_CHIP_ID"
-          cat > UniXNU/unixnu.local.toml <<EOF
-          [build]
-          device = "device"
-          uefi = "uefi-kebab"
-          unique_chip_id = "$UNIXNU_UNIQUE_CHIP_ID"
-          EOF
-      - name: package
-        run: ./device/scripts/package.sh --os "${{ inputs.os }}"
+          scripts/package.sh --os "$OS_PROFILE" --uefi ../uefi-kebab
+      - name: images
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-${{ inputs.os }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            UniXNU/out/kebab/*/*/boot/boot.img
+            UniXNU/out/kebab/*/*/payload/payload.img
+            UniXNU/out/kebab/*/*/kernel/kernel.macho
+            UniXNU/out/kebab/*/*/package.manifest.json
