@@ -1,0 +1,66 @@
+name: package
+
+# Runs scripts/package.sh of this repository on a macOS runner with the
+# UniXNU and Mu-Silicium checkouts beside it, the sibling layout board.toml
+# names. The platform seed comes from the repository secret
+# UNIXNU_UNIQUE_CHIP_ID and is baked into the images, so the artifacts of one
+# run belong to one device alone: download them, then delete the run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile of the images"
+        type: choice
+        options: ["17"]
+        default: "17"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 46e733132a52b16fb92f12802cfbe244814e6f2b # upstream main at the 2026-12-13 sync
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: Project-Silicium/Mu-Silicium
+          ref: 8471e47
+          path: uefi-kebab
+          submodules: recursive
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja bison pkgconf
+          {
+            echo "/opt/homebrew/opt/llvm/bin"
+            echo "/opt/homebrew/opt/lld/bin"
+            echo "/opt/homebrew/opt/gnu-sed/libexec/gnubin"
+          } >> "$GITHUB_PATH"
+      - name: inputs
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          test -n "$UNIXNU_UNIQUE_CHIP_ID"
+          cat > UniXNU/unixnu.local.toml <<EOF
+          [build]
+          device = "device"
+          uefi = "uefi-kebab"
+          unique_chip_id = "$UNIXNU_UNIQUE_CHIP_ID"
+          EOF
+      - name: package
+        run: ./device/scripts/package.sh --os "${{ inputs.os }}"

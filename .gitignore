@@ -3,3 +3,6 @@ out/
 local.toml
 *.log
 unixnu.local.toml
+__pycache__/
+*.pyc
+.cache/

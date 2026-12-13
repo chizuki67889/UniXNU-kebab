@@ -167,3 +167,8 @@ display-rotation = 0
 
 [adt.defaults.u32]
 sleep-disabled = 1
+
+[package]
+# scripts/package.sh resolves the UniXNU checkout from this path, relative to
+# this repository.  Keep the sibling layout the porting guide uses.
+unixnu = "../UniXNU"
