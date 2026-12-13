@@ -1,4 +1,19 @@
-# Checkpoint log in RAM
+# Log capture
+
+## Channels in use (2026-12)
+
+| Channel | What it gives | How |
+| --- | --- | --- |
+| Panel console | the kernel and firmware console text | photograph the screen; the panel is the only console the kernel has |
+| Firmware log ring | every `DEBUG()` line of the DXE phase, including `[KUFSCLK]`, `[KUFSPHY]`, `[KUFSMMU]` | `kebab_fwlog=1` in `kernel_args`; XNU dumps the ring at UFS init through `KebabFwLogDxe` |
+| USB recorder | whether the phone rebooted and whether the SoC crashed | `usb225.py` on the host; `REMOVE` = reboot, `ARRIVE ... 900E` = crash (`docs/flashing.md`) |
+| Boot checkpoint ring | 32 "did the kernel get this far" bytes | `KebabBootLog` in the firmware; writer below - legacy, the boot now reaches `mountroot` without it |
+
+The first three are what the current bring-up uses. The rest of this page is the
+design record of the checkpoint ring, because it is still built into the
+firmware and explains what `BOOTLOG` lines mean.
+
+---
 
 The kernel stops without a console, so the only signal used to be a timed reset:
 the patched kernel waits six seconds after a probe point and reboots, and a

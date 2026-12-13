@@ -1,4 +1,58 @@
-# kebab bring-up (measured on hardware, 2026-10-24)
+# kebab bring-up (measured on hardware)
+
+**How to read this record.** It is an append-only chronological log: each dated
+section states an image, what was measured on the phone, and what it excluded.
+Earlier sections describe states that no longer exist (the binary-GIC stub, the
+checkpoint ring, the old-fw kernel); keep them as history, not as instructions.
+The authoritative summary of where the port stands is
+[`porting.toml`](../porting.toml), and the repository overview is
+[`README.md`](../README.md).
+
+## Current state (2026-12-13)
+
+The PHY, the link and the host controller work: the firmware runs the vendor
+`ufs_qcom_power_up_sequence()` and reports `pcs raw 1 ready 1 at 0 ms`, the host
+reads `HCS 0x1cf` with `utrlrdy`, `utmrrdy`, `uicrdy` set and no error, UIC
+`DME_LINKSTARTUP` returns `IS 0x0`, and the adopt path installs both request
+lists.  The first doorbell's descriptor fetch still wedges the interconnect
+(`0x05C6/0x900E`), and the layer upstream has that this port does not is the
+`ufs-ddr` interconnect vote in `ufs_qcom_icc_init()`.  `bsd_init` and
+`mountroot` are reached; `IOFindBSDRoot` waits for the root device that the
+blocked command would provide.
+
+Directions already closed off, each with the section that proves it: kernel-side
+`REG_UFS_CFG1` writes (241-A), `phy+0x0d80` reads (242-A/243-A), UIC DME
+commands (248-A..250-A), DMA-window placement (246-A), SMMU stream detach
+(251-A).
+
+## Index of dated sections
+
+- 2026-10-24: first session - firmware boots, the menu works, UFS storage missing
+- 2026-10-25: payload volume found, kernel hand-off reached
+- 2026-10-25 (evening): the kernel runs — ExitBootServices was the wall
+- 2026-10-26: the kernel reaches the console initialisation
+- 2026-10-27: the kernel reaches the BSD layer
+- 2026-10-28: 32 checkpoints in one page
+- 2026-10-28 late: the DRAM flag page does not survive the reset
+- 2026-10-29: IOKit bring-up, the device tree read and the probe chain
+- 2026-10-30: IOKit initialisation passes, the stall moves to the commpage
+- 2026-10-31: from IOKit to bsd_init, and the interrupt-controller circle
+- 2026-11-01: old-fw CI, BSD UFS driver, and the timer stop
+- 2026-11-02: source GICv3 from GFander and the console gap
+- 2026-11-03: into bsd_init, and the IOFindBSDRoot wait
+- 2026-11-04: the early-root build and the new-kernel regression
+- 2026-11-04: no-early control and the probe-stub fragility
+- 2026-11-08: early boot bisection
+- 2026-11-09: QEMU entry fixture and the boot_args limitation
+- 2026-11-22: 4 KiB early boot - three page-table bugs and the stage bars
+- 2026-12-12 — build 218, first TEST UNIT READY
+- 2026-12-13 — the PHY locks and the link comes up (from firmware)
+- 2026-12-13 evening — DME is not available, and the data path is the only gate
+- 2026-12-13 late — what upstream does, and the one gap that is left
+
+---
+
+## 2026-10-24: first session - firmware boots, the menu works, UFS storage missing
 
 Unit: OnePlus 8T `KB2000` (kebab, SM8250), 12+256, ColorOS 14, unlocked
 (`verifiedbootstate=orange`), TWRP/Magisk available for diagnostics.
@@ -2691,7 +2745,7 @@ complete at that moment.
 Images: `noBootLog217` is the diagnostic build (no doorbell, reaches the mount
 loop).  Safe: `noBootLog204`.
 
-### 2026-12-12 — build 218, first TEST UNIT READY
+## 2026-12-12 — build 218, first TEST UNIT READY
 
 The last visible line in `IMG_20261212_093222.jpg` is `MARK_PI plain IE store retired`.
 The IE write, its barriers and the IE readback returned. The photo shows no
@@ -2724,7 +2778,7 @@ boot result alone cannot establish which change caused it.
 
 Build 219 was packed with the live DTB (9,994,240 bytes) and flashed to boot_a on 2fec8ba6. Fastboot reported OKAY for writing and rebooting. Panel output and UFS command completion are pending.
 
-### 2026-12-13 — the PHY locks and the link comes up (from firmware)
+## 2026-12-13 — the PHY locks and the link comes up (from firmware)
 
 Four kernel-only attempts settled what XNU can and cannot do to this UFS PHY, and the
 answer moved the PHY bring-up into firmware.
@@ -2788,7 +2842,7 @@ attributes (`DME_VS_CORE_CLK_CTRL`, `PA_VS_CORE_CLK_40NS_CYCLES`) and
 into the same firmware driver), and only then go back to the XPU/NoC/BCM layer, which
 still has no register map.
 
-### 2026-12-13 evening — DME is not available, and the data path is the only gate
+## 2026-12-13 evening — DME is not available, and the data path is the only gate
 
 After 245-A proved the link can come up, four more images chased the doorbell wedge
 through the UniPro/DME layer.  All four closed it off:
@@ -2825,7 +2879,7 @@ What is left for the data path, in order of cost:
 3. only then the XPU/NoC/BCM layer, which still has no register map in the material at
    hand.
 
-### 2026-12-13 late — what upstream does, and the one gap that is left
+## 2026-12-13 late — what upstream does, and the one gap that is left
 
 Comparing with mainline (`drivers/ufs/host/ufs-qcom.c`, `arch/arm64/boot/dts/qcom/sm8250.dtsi`)
 turned up three things this port never does.  Two are now measured, one is left.

@@ -1,9 +1,10 @@
-# Device agent guide — OnePlus 8T (kebab)
+# Device agent guide - OnePlus 8T (kebab)
 
-This repository owns the board DTS, peripheral wiring, component selections,
-firmware inputs, partition layout and packaging for the OnePlus 8T (KB2000,
-SM8250). The authoritative state lives in [`porting.toml`](porting.toml); the
-measurements behind it are in [`docs/bring-up.md`](docs/bring-up.md).
+This repository owns the board tree, peripheral wiring, component selection,
+firmware selection, partition layout and packaging for the OnePlus 8T (KB2000,
+SM8250). The authoritative state is [`porting.toml`](porting.toml); the
+measurements behind it are in [`docs/bring-up.md`](docs/bring-up.md), and what is
+deliberately absent is in [`docs/provenance.md`](docs/provenance.md).
 
 ## Read first
 
@@ -11,76 +12,83 @@ measurements behind it are in [`docs/bring-up.md`](docs/bring-up.md).
 | --- | --- |
 | Every change | [Porting](https://unixnu.com/porting/), [device repository](https://unixnu.com/porting/device-repository), [record guide](https://unixnu.com/porting/records) |
 | Hardware | [Device tree](https://unixnu.com/porting/device-tree), [matching](https://unixnu.com/drivers/device-tree-matching), `dts/kebab.dts`, `UniXNU-sm8250-common` |
-| Firmware | [UEFI firmware](https://unixnu.com/porting/uefi-firmware), `docs/patches/mu-basecore-kebab.patch`, `docs/patches/mu-silicium-kebab.patch` |
-| Kernel | [Source and patches](https://unixnu.com/xnu/source-and-patches), [boot arguments](https://unixnu.com/xnu/boot-arguments) |
-| Images | [Prelink](https://unixnu.com/concepts/prelink), [payload](https://unixnu.com/concepts/payload) |
-| Debugging | [Green bar](https://unixnu.com/guide/debugging#green-bar), [log capture](https://unixnu.com/porting/log-capture) |
+| Firmware | [UEFI firmware](https://unixnu.com/porting/uefi-firmware), `docs/patches/`, `chizuki67889/uefi-kebab` |
+| Kernel | [Source and patches](https://unixnu.com/xnu/source-and-patches), [boot arguments](https://unixnu.com/xnu/boot-arguments), `patches/xnu/series` |
+| Images | [Prelink](https://unixnu.com/concepts/prelink), [payload](https://unixnu.com/concepts/payload), [packaging](https://unixnu.com/porting/packaging) |
+| Storage | [UFS](https://unixnu.com/porting/ufs), `docs/bring-up.md` (December sections) |
+| Debugging | [Log capture](https://unixnu.com/porting/log-capture), `docs/log-capture.md` |
 
 ## Build
 
-Run from a UniXNU checkout with this repository, `UniXNU-sm8250-common` and a
-Mu-Silicium tree as siblings:
+One command builds dependencies, preflight, patches, kernel, package, firmware,
+payload, boot image and the manifest, with this repository, `UniXNU` and
+`uefi-kebab` checked out as siblings:
 
 ```sh
-./unixnu fetch
-./unixnu defconfig kebab_defconfig -D ../UniXNU-kebab
-./unixnu status --json
-./unixnu build kernel                       # macOS runner, ~17 min
-./unixnu build payload -D ../UniXNU-kebab --kernel <kernel.macho> \
-    --uefi <Mu-Silicium> --unique-chip-id <hex>
-./unixnu build firmware -D ../UniXNU-kebab --uefi <Mu-Silicium>
-./unixnu bootimg -D ../UniXNU-kebab --uefi <Mu-Silicium> \
-    --fd <SILICIUM_UEFI.fd> --dtb <live.dtb> --ramdisk none
-fastboot flash boot_a <image>
+UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-kebab
 ```
 
-The boot image **must** carry the phone's own live device tree. ABL refuses to
-hand over the framebuffer without `cont_splash_region@9c000000`, which shows up
-as a black panel.
+`scripts/package.sh --check` stops after deps, preflight and patches, which is
+the only part that runs without macOS and the fastest way to tell whether the
+configuration still resolves. `.github/workflows/package.yml` runs the same
+command on a `macos-26` runner.
 
-## Current stage
+For a single stage on a prepared tree:
 
-Firmware, menu, payload volume and DarwinBoot work. Kernel builds run from the maintained UniXNU
-Actions; the temporary `UniXNU-ci` mirror and the `KebabRamDisk` repository are
-retired.
+```sh
+./unixnu defconfig kebab_defconfig -D ../UniXNU-kebab
+./unixnu status --json -D ../UniXNU-kebab
+./unixnu build kernel -D ../UniXNU-kebab
+./unixnu build payload -D ../UniXNU-kebab --kernel <kernel.macho> --uefi ../uefi-kebab --unique-chip-id <hex>
+./unixnu build firmware -D ../UniXNU-kebab --uefi ../uefi-kebab
+./unixnu bootimg -D ../UniXNU-kebab --uefi ../uefi-kebab --dtb <live.dtb> --ramdisk none
+```
 
-The active interrupt path is now GFander's source-level GICv3 design:
-`HAS_GIC_V3` in the board header, Group-1 setup in `pe_fiq.c`, and the Group-1
-dispatch in `sleh_irq`. The patch is
-`patches/xnu/10063-kebab-gic-vtimer.patch`; it builds in CI.
+Outputs land under `out/kebab/ipados-17.7.11-21H461/kebab/`: `kernel/kernel.macho`,
+`payload/payload.img`, `boot/boot.img`, `package.manifest.json`.
 
-The source-GIC hardware images (`srcgic5`, `srcgic6`) still show only colour
-bars and no text, so the console/panic transport is unresolved.
+## Current stage (2026-12-13)
 
-The KEBAB machine config and the binary GIC stub boot the early kernel; the
-timer heartbeat runs after enabling IRQs at `bsd_init`. The source
-framebuffer stage markers are not reliable enough to prove `bsd_init`,
-`IOFindBSDRoot` or `kebab_ufs_rootdev`, and the panic-screen path did not
-render text on the old firmware. The UFS driver uses 16 KiB-aligned DMA on the 4 KiB kernel. As of
-2026-12-13 the PHY locks and the link is up from firmware, and the first
-doorbell still wedges the interconnect; the remaining layer is the `ufs-ddr`
-interconnect vote. UART was declined, so the next step needs another
-trustworthy observation channel before more UFS changes.
-`ufsprobe2` did **not** show the green band 15, so `IOFindBSDRoot` is not
-reached yet. Retting `loopattach`/`inittodr` made the boot worse and was
-reverted.
+* Firmware, boot menu, payload volume and DarwinBoot are verified on hardware.
+* The kernel builds and boots to `bsd_init` and `mountroot`.
+* UFS: the PHY locks and the link is up from firmware (`pcs raw 1 ready 1 at
+  0 ms`), the host is ready (`HCS 0x1cf`, `err 0`), UIC link startup is clean and
+  both request lists are installed. The first doorbell's descriptor fetch wedges
+  the interconnect (`0x05C6/0x900E`).
+* The layer upstream has and this port does not is the `ufs-ddr` interconnect
+  vote (`icc_set_bw`) in `ufs_qcom_icc_init()`, cast through RPMh. Nothing else
+  in the upstream sequence is missing.
+* Display, touch, GPU and Wi-Fi are not started; the defconfig keeps them off.
 
-The BSD `kebab_ufs` driver is linked, the ADT contains `/kebab-ufs`, and
-`board.toml` carries `rd=ufsroot0 ufsroot=userdata rootrw=0`. UFS root is not
-confirmed yet.
+## Do not retry without new information
 
-Two firmware facts are easy to lose and expensive to rediscover:
+Each of these cost a flash cycle and is documented with its image in
+`docs/bring-up.md`:
 
-- `ExitBootServices` never returns unless its notifications are skipped; see
+| Direction | Why it is closed |
+| --- | --- |
+| Writing `REG_UFS_CFG1` from XNU | the store never retires once the QSERDES PLL is reset (241-A), and after the SerDes start even a load stalls (244-A) |
+| Reading `phy+0x0d80` to see the lock | the read stalls the bus; the firmware reports readiness instead (242-A/243-A) |
+| UIC `DME_GET` / `DME_SET` | from the DXE they leave the engine unusable (248-A/249-A), from the kernel they panic (250-A); only `DME_LINKSTARTUP` works |
+| Moving the DMA window | 0x94000000 below 4 GiB behaves exactly like high memory (246-A) |
+| Relying on the SMMU detach | the UFS stream ids are detached by the firmware and are re-opened as bypass; the doorbell still wedges (251-A) |
+| Asserting the PHY soft reset | it is already released at boot, and asserting it is what kills the controller (242-A) |
+
+## Firmware facts that are expensive to rediscover
+
+* `ExitBootServices` never returns unless its notifications are skipped; see
   `docs/patches/mu-basecore-kebab.patch`.
-- The kernel must be loaded above `0x40000000` with a 3 GiB window, otherwise
+* The kernel must be loaded above `0x40000000` with a 3 GiB window, otherwise
   `arm_vm_init`'s early I/O page tables do not fit.
+* The boot image **must** carry the phone's own live device tree. ABL refuses to
+  hand over the framebuffer without `cont_splash_region@9c000000`, which shows up
+  as a black panel.
 
-## Probes
+## Probes (debugging technique)
 
-`board.toml` currently has **no entry probe**; normal boots use the baseline
-kernel. For a bisect, add `entry_probe_reset_delay`, `entry_probe_reset_after`
-and `entry_probe_reset_in` and remove them afterwards:
+`board.toml` currently has no entry probe. For a bisect, add
+`entry_probe_reset_delay`, `entry_probe_reset_after` and
+`entry_probe_reset_in`, then remove them:
 
 ```toml
 entry_probe_reset_delay = 6
@@ -89,16 +97,18 @@ entry_probe_reset_in = "_machine_startup"
 ```
 
 A reboot six seconds after the stage bars means the probe point was reached; a
-still screen means the hang is at or before it. Probes can mislead: an
-inline-assembly probe hardcoded to an identity map crashes once `arm_vm_init`
-closes that mapping and looks exactly like a kernel hang.
+still screen means the hang is at or before it. An inline-assembly probe
+hardcoded to an identity map crashes once `arm_vm_init` closes that mapping and
+looks exactly like a kernel hang.
 
 ## Record
 
-Update the affected [`porting.toml`](porting.toml) area with every change, then:
+Update the affected [`porting.toml`](porting.toml) area with every change, then
+run the checker from a UniXNU checkout:
 
 ```sh
 python3 scripts/porting-record.py check --device ../UniXNU-kebab
 ```
 
-Keep the README concise; the record carries the evidence.
+Keep the README concise; the record carries the evidence, and
+`docs/bring-up.md` carries the chronology.
