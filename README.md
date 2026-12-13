@@ -85,9 +85,9 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-k
   that runs without a macOS host; it is the quickest way to confirm the
   configuration still resolves.
 
-`.github/workflows/package.yml` runs the same command on a `macos-26` runner
-with this repository, UniXNU and `uefi-kebab` checked out side by side, and
-uploads the four outputs as the `images-17` artifact. See the
+There is no CI: the images are built on the machine that owns the phone. A
+clean rebuild takes about 40 minutes (the kernel step dominates); changing only
+boot arguments reuses everything and finishes in a few minutes. See the
 [packaging script](https://unixnu.com/porting/packaging) page for the fixed
 steps and the `board.toml` keys.
 

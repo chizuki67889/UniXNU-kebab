@@ -28,10 +28,9 @@ payload, boot image and the manifest, with this repository, `UniXNU` and
 UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-kebab
 ```
 
-`scripts/package.sh --check` stops after deps, preflight and patches, which is
-the only part that runs without macOS and the fastest way to tell whether the
-configuration still resolves. `.github/workflows/package.yml` runs the same
-command on a `macos-26` runner.
+`scripts/package.sh --check` stops after deps, preflight and patches: it takes a
+minute and is the fastest way to tell whether pins, patches and configuration
+still resolve. There is no CI; builds run on the machine that owns the phone.
 
 For a single stage on a prepared tree:
 

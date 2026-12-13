@@ -23,7 +23,7 @@ boot/boot.img        <- flash this one
 package.manifest.json
 ```
 
-The `package` workflow uploads the same four files as the `images-17` artifact.
+There is no CI artifact: these files are produced locally by that command.
 Before flashing, check the image is the one you mean:
 
 ```powershell
