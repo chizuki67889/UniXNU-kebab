@@ -2790,3 +2790,40 @@ attributes (`DME_VS_CORE_CLK_CTRL`, `PA_VS_CORE_CLK_40NS_CYCLES`) and
 `PA_LOCAL_TX_LCC_ENABLE = 0` before link startup (all of them DME writes, so they can go
 into the same firmware driver), and only then go back to the XPU/NoC/BCM layer, which
 still has no register map.
+
+### 2026-12-13 evening — DME is not available, and the data path is the only gate
+
+After 245-A proved the link can come up, four more images chased the doorbell wedge
+through the UniPro/DME layer.  All four closed it off:
+
+| image | change | result |
+|---|---|---|
+| 246-A | DMA in the firmware-reserved 0x94000000 window (below 4 GiB) | identical 900E at the first doorbell |
+| 248-A | DME_RESET + DME_ENABLE + three DME_GETs + `PA_LOCAL_TX_LCC_ENABLE = 0`, issued from the firmware DXE | kernel stops right after `MARK_230_TUR_LAYOUT_OK_NO_RING`, **before** its own UIC access: the DXE UIC command left the engine unusable |
+| 249-A | same but without DME_RESET/ENABLE (GETs + the LCC write only) | same stop, so *any* UIC command from DXE is fatal to the kernel's later UIC use |
+| 250-A | DME code moved into the kernel, right before the link startup (LCC write + three DME_GETs) | **panic** right at that point, `900E` 36 s in: UIC DME_GET/DME_SET (opcodes 0x01/0x02) wedge this controller, while DME_LINKSTARTUP (0x16) completes normally |
+
+The firmware log also settles the PHY question for good: `KebabUfsClockDxe` reports
+
+    [KUFSPHY] pcs raw 1 ready 1 at 0 ms
+
+i.e. the PCS reports ready on the **first** read, immediately after the SerDes start.
+The PHY is locked; XNU simply cannot read `phy+0x0d80` (that path stalls from the kernel,
+see 242-A/243-A).  So the PHY, the clocks, the reference clock and the link are all
+confirmed good, and the remaining failure is exactly the first descriptor fetch.
+
+State left behind: kernel DME code reverted, firmware keeps `KebabUfsPhyBringUp()`,
+`boot_a` = `noBootLog247-S` (firmware PHY + adopt path + link startup, no doorbell, reaches
+the mount loop, `HCS err=0`).
+
+What is left for the data path, in order of cost:
+
+1. find out *why* the fetch wedges: the store to `UTRLDBR` with a running list has never
+   retired.  A cheap next probe is to ring the **task management** doorbell (`UTMRLDBR`)
+   instead, which fetches a different descriptor through the same master: if it retires,
+   the UTRL path specifically is broken; if it also wedges, it is the master's DRAM
+   access;
+2. firmware-side `ufs_qcom_enable_hw_clk_gating()` and the UTP CGC bits
+   (`UTP_TASK_REQ_LIST`-side clock gating), which the vendor enables after link startup;
+3. only then the XPU/NoC/BCM layer, which still has no register map in the material at
+   hand.

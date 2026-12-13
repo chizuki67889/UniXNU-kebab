@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..e8cbbe6
+index 0000000..5032961
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,2421 @@
+@@ -0,0 +1,2422 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -236,6 +236,7 @@ index 0000000..e8cbbe6
 +static int kebab_234a;
 +static int kebab_237a;
 +static int kebab_238a;      /* 238-A: skip the serdes ready read */      /* 237-A: skip the post-calibration CFG1 clear */      /* 234-A: issue UIC DME_LINKSTARTUP before ringing */
++
 +static int firmware_win;   /* DMA window reserved by firmware (device mapping) */      /* 233-A: use the firmware-reserved low DMA window */      /* 232-B: valid UTRD, invalid UPIU type */      /* 232-A: stop the UTRL list before ringing */      /* 231-S: ring exactly one TUR after all checks pass */                 /* 1 = snapshot only, never ring */
 +static uint64_t kebab_226_utrl_rb, kebab_226_utmrl_rb;   /* 1 = REF, 2 = T1 (set by the branch that runs) */
 +
