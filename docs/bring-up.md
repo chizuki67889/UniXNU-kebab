@@ -1012,5 +1012,3 @@ which is where the next device work belongs.
 
 QEMU was run with 1 GiB (`dram_size`/`owned_memory_size` reduced for the
 WSL host) and AAVMF instead of the macOS EDK2 path.
-
-1234567
