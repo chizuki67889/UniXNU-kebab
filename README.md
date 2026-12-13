@@ -54,6 +54,7 @@ before the controller and device are initialised.  This port has no RPMh/ICC pat
 | `scripts/` | archive builders and the kebab ADT generator |
 | `package/unixnu.toml` | UniXNU boot menu configuration for the device kit |
 | `docs/bring-up.md` | what was measured on hardware and what it took to boot |
+| `docs/provenance.md` | what is deliberately not in this repository (vendor firmware, IPSW members) and how the two derived data files are licensed |
 | `drivers/KebabRamDisk` | submodule: UEFI driver that exposes the firmware-embedded payload as a RAM disk |
 | `unixnu.lock` | pinned source commits written by `unixnu fetch` |
 
