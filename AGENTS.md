@@ -40,9 +40,9 @@ as a black panel.
 
 ## Current stage
 
-Firmware, menu, payload volume and DarwinBoot work. The old-fw CI kernel builds
-through a temporary mirror (`stevedang67889/UniXNU-ci`), because Actions on the
-fork are disabled.
+Firmware, menu, payload volume and DarwinBoot work. Kernel builds run from the maintained UniXNU
+Actions; the temporary `UniXNU-ci` mirror and the `KebabRamDisk` repository are
+retired.
 
 The active interrupt path is now GFander's source-level GICv3 design:
 `HAS_GIC_V3` in the board header, Group-1 setup in `pe_fiq.c`, and the Group-1
@@ -56,8 +56,10 @@ The KEBAB machine config and the binary GIC stub boot the early kernel; the
 timer heartbeat runs after enabling IRQs at `bsd_init`. The source
 framebuffer stage markers are not reliable enough to prove `bsd_init`,
 `IOFindBSDRoot` or `kebab_ufs_rootdev`, and the panic-screen path did not
-render text on the old firmware. The UFS driver now uses 16 KiB-aligned DMA
-on the 4 KiB kernel. UART was declined, so the next step needs another
+render text on the old firmware. The UFS driver uses 16 KiB-aligned DMA on the 4 KiB kernel. As of
+2026-12-13 the PHY locks and the link is up from firmware, and the first
+doorbell still wedges the interconnect; the remaining layer is the `ufs-ddr`
+interconnect vote. UART was declined, so the next step needs another
 trustworthy observation channel before more UFS changes.
 `ufsprobe2` did **not** show the green band 15, so `IOFindBSDRoot` is not
 reached yet. Retting `loopattach`/`inittodr` made the boot worse and was
