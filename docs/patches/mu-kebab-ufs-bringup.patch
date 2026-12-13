@@ -1,0 +1,1686 @@
+From 3b39662a83f84b4334db9983473492f64e2963f4 Mon Sep 17 00:00:00 2001
+From: chizuki67889 <chizuki67889@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 22:09:51 +0800
+Subject: [PATCH] kebab: UFS PHY bring-up, firmware log and payload RAM disk
+ for the OnePlus 8T
+
+Firmware side of the UniXNU kebab port.  The UFS work is here because XNU
+cannot do it: a store to REG_UFS_CFG1 never retires once the QSERDES PLL is
+reset (noBootLog241-A), phy+0x0d80 cannot be read at all (242-A/243-A), and UIC
+DME_GET/DME_SET wedge the controller (248-A..250-A).  KebabUfsClockDxe runs
+ufs_qcom_power_up_sequence() instead - power domain, nine branch clocks, four
+RCG roots, SMMU stream re-open, the vendor QMP v4 calibration tables, SerDes
+start and the PCS poll - and the log line "pcs raw 1 ready 1 at 0 ms" is the
+result: the PHY locks and the link comes up.
+
+The SMMU part is separate: Kona PlatformSec calls ArmSmmuDetach with only the
+display stream ids, so the UFS streams 0x0e0 and 0x4e0 arrive detached.  They
+are re-opened as bypass, which is the state an IOMMU-unaware kernel needs.
+
+Also here: the boot checkpoint ring (KebabBootLog), the firmware log
+(KebabFwLogDxe), the RPMh protocol probe, the payload RAM disk driver, the
+frame-buffer serial port fixes, and the FV size / payload raw region the
+packaging step fills in.
+---
+ BootShim/BootShim.S                           |   2 +-
+ .../Driver/KebabBootLog/KebabBootLog.c        |  77 ++++
+ .../Driver/KebabBootLog/KebabBootLog.inf      |  28 ++
+ .../Driver/KebabRamDisk/KebabRamDisk.c        | 162 ++++++++
+ .../Driver/KebabRamDisk/KebabRamDisk.dec      |   8 +
+ .../Driver/KebabRamDisk/KebabRamDisk.inf      |  31 ++
+ .../OnePlus/kebabPkg/Include/APRIORI.inc      |  18 +-
+ Platforms/OnePlus/kebabPkg/Include/DXE.inc    |  24 +-
+ .../ConfigurationMapLib/ConfigurationMapLib.c |   2 +-
+ .../Library/MemoryMapLib/MemoryMapLib.c       |   3 +
+ Platforms/OnePlus/kebabPkg/README.md          |  24 ++
+ Platforms/OnePlus/kebabPkg/kebab.dsc          |  28 ++
+ Platforms/OnePlus/kebabPkg/kebab.fdf          |  27 +-
+ Resources/Configs/kebab.toml                  |   2 +-
+ .../Drivers/KebabFwLogDxe/KebabFwLogDxe.c     |  52 +++
+ .../Drivers/KebabFwLogDxe/KebabFwLogDxe.inf   |  25 ++
+ .../KebabRpmhProbeDxe/KebabRpmhProbeDxe.c     | 364 ++++++++++++++++++
+ .../KebabRpmhProbeDxe/KebabRpmhProbeDxe.inf   |  41 ++
+ .../KebabUfsClockDxe/KebabUfsClockDxe.c       | 356 +++++++++++++++++
+ .../KebabUfsClockDxe/KebabUfsClockDxe.inf     |  27 ++
+ .../Silicium/SiliciumPkg/Include/KebabFwLog.h |  29 ++
+ .../FrameBufferSerialPortLib.c                |  32 ++
+ 22 files changed, 1336 insertions(+), 26 deletions(-)
+ create mode 100644 Platforms/OnePlus/kebabPkg/Driver/KebabBootLog/KebabBootLog.c
+ create mode 100644 Platforms/OnePlus/kebabPkg/Driver/KebabBootLog/KebabBootLog.inf
+ create mode 100644 Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/KebabRamDisk.c
+ create mode 100644 Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/KebabRamDisk.dec
+ create mode 100644 Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/KebabRamDisk.inf
+ create mode 100644 Platforms/OnePlus/kebabPkg/README.md
+ create mode 100644 Silicon/Silicium/SiliciumPkg/Drivers/KebabFwLogDxe/KebabFwLogDxe.c
+ create mode 100644 Silicon/Silicium/SiliciumPkg/Drivers/KebabFwLogDxe/KebabFwLogDxe.inf
+ create mode 100644 Silicon/Silicium/SiliciumPkg/Drivers/KebabRpmhProbeDxe/KebabRpmhProbeDxe.c
+ create mode 100644 Silicon/Silicium/SiliciumPkg/Drivers/KebabRpmhProbeDxe/KebabRpmhProbeDxe.inf
+ create mode 100755 Silicon/Silicium/SiliciumPkg/Drivers/KebabUfsClockDxe/KebabUfsClockDxe.c
+ create mode 100755 Silicon/Silicium/SiliciumPkg/Drivers/KebabUfsClockDxe/KebabUfsClockDxe.inf
+ create mode 100644 Silicon/Silicium/SiliciumPkg/Include/KebabFwLog.h
+
+diff --git a/BootShim/BootShim.S b/BootShim/BootShim.S
+index 4d20855..b03d178 100644
+--- a/BootShim/BootShim.S
++++ b/BootShim/BootShim.S
+@@ -7,7 +7,7 @@ _StackBase:
+   .quad FD_BASE         /* Text Offset */
+ 
+ _StackSize:
+-  .quad FD_SIZE         /* Image Size */
++  .quad FD_SIZE + (_Payload - _Head)  /* shim + firmware volume */
+   .quad 0               /* Flags */
+   .quad 0               /* Reserved */
+   .quad 0               /* Reserved */
+diff --git a/Platforms/OnePlus/kebabPkg/Driver/KebabBootLog/KebabBootLog.c b/Platforms/OnePlus/kebabPkg/Driver/KebabBootLog/KebabBootLog.c
+new file mode 100644
+index 0000000..cf5168d
+--- /dev/null
++++ b/Platforms/OnePlus/kebabPkg/Driver/KebabBootLog/KebabBootLog.c
+@@ -0,0 +1,77 @@
++/** @file
++  Reads the stage-1 checkpoint flags that the kernel probe stubs leave in RAM.
++
++  Each checkpoint writes one byte into the last 32 bytes of the reserved
++  panic-log page (0x17F00FE0) and waits for the write to reach memory. This
++  driver runs before the payload is loaded, prints which bytes are set, clears
++  them and holds the panel so the result can be photographed. A warm reset
++  keeps the panic-log page, which is what makes the hand-over work.
++**/
++
++#include <Uefi.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/CacheMaintenanceLib.h>
++#include <Library/DebugLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++
++#define KEBAB_PROBE_PRAM_BASE   0x17F00000ULL
++#define KEBAB_PROBE_PRAM_SIZE   0x00001000ULL
++#define KEBAB_PROBE_FLAG_OFFSET 0x20ULL
++#define KEBAB_PROBE_BASE        (KEBAB_PROBE_PRAM_BASE + KEBAB_PROBE_PRAM_SIZE - KEBAB_PROBE_FLAG_OFFSET)
++#define KEBAB_PROBE_COUNT       32
++
++EFI_STATUS
++EFIAPI
++KebabBootLogEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  volatile UINT8  *Flags;
++  UINT32          Index;
++  UINT32          Last;
++  BOOLEAN         Any;
++
++  Flags = (volatile UINT8 *)(UINTN)KEBAB_PROBE_BASE;
++
++  DEBUG ((DEBUG_ERROR, "\n================ KEBAB BOOTLOG ================\n"));
++  DEBUG ((DEBUG_ERROR, "BOOTLOG probe base=%lx pram=%lx+%lx count=%u\n",
++          (UINT64)KEBAB_PROBE_BASE, (UINT64)KEBAB_PROBE_PRAM_BASE,
++          (UINT64)KEBAB_PROBE_PRAM_SIZE, KEBAB_PROBE_COUNT));
++
++  InvalidateDataCacheRange ((VOID *)(UINTN)KEBAB_PROBE_BASE, KEBAB_PROBE_COUNT);
++
++  Any  = FALSE;
++  Last = 0;
++  for (Index = 0; Index < KEBAB_PROBE_COUNT; Index++) {
++    if (Flags[Index] != 0) {
++      Any  = TRUE;
++      Last = Index;
++    }
++  }
++
++  for (Index = 0; Index < KEBAB_PROBE_COUNT; Index += 8) {
++    DEBUG ((DEBUG_ERROR, "BOOTLOG %02u: %02x %02x %02x %02x %02x %02x %02x %02x\n",
++            Index,
++            Flags[Index + 0], Flags[Index + 1], Flags[Index + 2], Flags[Index + 3],
++            Flags[Index + 4], Flags[Index + 5], Flags[Index + 6], Flags[Index + 7]));
++  }
++
++  if (Any) {
++    DEBUG ((DEBUG_ERROR, "BOOTLOG set:"));
++    for (Index = 0; Index < KEBAB_PROBE_COUNT; Index++) {
++      if (Flags[Index] != 0) {
++        DEBUG ((DEBUG_ERROR, " %u", Index));
++      }
++    }
++    DEBUG ((DEBUG_ERROR, "\nBOOTLOG last=%u next=%u\n", Last, Last + 1));
++  } else {
++    DEBUG ((DEBUG_ERROR, "BOOTLOG no checkpoint was reached\n"));
++  }
++
++  SetMem ((VOID *)(UINTN)KEBAB_PROBE_BASE, KEBAB_PROBE_COUNT, 0);
++  WriteBackDataCacheRange ((VOID *)(UINTN)KEBAB_PROBE_BASE, KEBAB_PROBE_COUNT);
++  gBS->Stall (5000000);
++  return EFI_SUCCESS;
++}
+diff --git a/Platforms/OnePlus/kebabPkg/Driver/KebabBootLog/KebabBootLog.inf b/Platforms/OnePlus/kebabPkg/Driver/KebabBootLog/KebabBootLog.inf
+new file mode 100644
+index 0000000..f3e911e
+--- /dev/null
++++ b/Platforms/OnePlus/kebabPkg/Driver/KebabBootLog/KebabBootLog.inf
+@@ -0,0 +1,28 @@
++## @file
++#  Reads the kernel checkpoint flags left in RAM by the probe stubs and prints
++#  them to the firmware log, which Kebab renders on the panel.
++##
++[Defines]
++  INF_VERSION    = 0x00010005
++  BASE_NAME      = KebabBootLog
++  FILE_GUID      = 7D1E2A44-9C33-4F0B-B6A1-5E8C2D4F6A71
++  MODULE_TYPE    = DXE_DRIVER
++  VERSION_STRING = 1.0
++  ENTRY_POINT    = KebabBootLogEntry
++
++[Sources]
++  KebabBootLog.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++
++[LibraryClasses]
++  UefiDriverEntryPoint
++  UefiBootServicesTableLib
++  BaseLib
++  BaseMemoryLib
++  CacheMaintenanceLib
++  DebugLib
++
++[Depex]
++  TRUE
+diff --git a/Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/KebabRamDisk.c b/Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/KebabRamDisk.c
+new file mode 100644
+index 0000000..8390288
+--- /dev/null
++++ b/Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/KebabRamDisk.c
+@@ -0,0 +1,162 @@
++#include <Uefi.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiLib.h>
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Protocol/BlockIo.h>
++#include <Protocol/DevicePath.h>
++
++//
++// The payload FAT image is a raw region of the firmware device at 0x300000.
++// Publish it as a read-only block device so PartitionDxe/FatPkg mount it; a
++// RAM disk through RamDiskDxe needs its memory allocated as pages and refused
++// the pool buffer this driver can get.
++//
++#define KEBAB_FD_BASE        0x9FC00000UL
++#define KEBAB_PAYLOAD_OFFSET 0x00300000UL
++#define KEBAB_BLOCK_SIZE     512U
++
++#pragma pack(1)
++typedef struct {
++  VENDOR_DEVICE_PATH         Vendor;
++  EFI_DEVICE_PATH_PROTOCOL   End;
++} KEBAB_DEVICE_PATH;
++#pragma pack()
++
++STATIC KEBAB_DEVICE_PATH  mDevicePath = {
++  {
++    { HARDWARE_DEVICE_PATH, HW_VENDOR_DP, { sizeof (VENDOR_DEVICE_PATH), 0 } },
++    { 0x7F3C2B1A, 0x9D4E, 0x4C21, { 0x8B, 0x7A, 0x1E, 0x2D, 0x3C, 0x4B, 0x5A, 0x75 } }
++  },
++  { END_DEVICE_PATH_TYPE, END_ENTIRE_DEVICE_PATH_SUBTYPE, { sizeof (EFI_DEVICE_PATH_PROTOCOL), 0 } }
++};
++
++STATIC EFI_BLOCK_IO_MEDIA     mMedia;
++STATIC EFI_BLOCK_IO_PROTOCOL  mBlockIo;
++STATIC UINT8                  *mPayload;
++STATIC UINT64                 mSize;
++
++STATIC
++EFI_STATUS
++EFIAPI
++KebabReset (
++  IN EFI_BLOCK_IO_PROTOCOL  *This,
++  IN BOOLEAN                ExtendedVerification
++  )
++{
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++KebabReadBlocks (
++  IN  EFI_BLOCK_IO_PROTOCOL  *This,
++  IN  UINT32                 MediaId,
++  IN  EFI_LBA                Lba,
++  IN  UINTN                  BufferSize,
++  OUT VOID                   *Buffer
++  )
++{
++  UINT64 Offset;
++
++  if (Buffer == NULL) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  if (BufferSize == 0) {
++    return EFI_SUCCESS;
++  }
++
++  Offset = MultU64x32 (Lba, KEBAB_BLOCK_SIZE);
++  if ((MediaId != mMedia.MediaId) || (Offset + BufferSize > mSize)) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  CopyMem (Buffer, mPayload + Offset, BufferSize);
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++KebabWriteBlocks (
++  IN EFI_BLOCK_IO_PROTOCOL  *This,
++  IN UINT32                 MediaId,
++  IN EFI_LBA                Lba,
++  IN UINTN                  BufferSize,
++  IN VOID                   *Buffer
++  )
++{
++  return EFI_WRITE_PROTECTED;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++KebabFlushBlocks (
++  IN EFI_BLOCK_IO_PROTOCOL  *This
++  )
++{
++  return EFI_SUCCESS;
++}
++
++EFI_STATUS
++EFIAPI
++KebabRamDiskEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS  Status;
++  EFI_HANDLE  Handle;
++  UINT32      Start;
++  UINT32      Sectors;
++
++  mPayload = (UINT8 *)(KEBAB_FD_BASE + KEBAB_PAYLOAD_OFFSET);
++  DEBUG ((DEBUG_ERROR, "[KebabRamDisk] entry, payload at %p\n", mPayload));
++
++  if ((mPayload[510] != 0x55) || (mPayload[511] != 0xAA)) {
++    DEBUG ((DEBUG_ERROR, "[KebabRamDisk] no MBR signature\n"));
++    return EFI_SUCCESS;
++  }
++
++  CopyMem (&Start, mPayload + 446 + 8, sizeof (Start));
++  CopyMem (&Sectors, mPayload + 446 + 12, sizeof (Sectors));
++  mSize = MultU64x32 ((UINT64)Start + Sectors, KEBAB_BLOCK_SIZE);
++  DEBUG ((DEBUG_ERROR, "[KebabRamDisk] MBR: start %u sectors %u size %lu\n", Start, Sectors, mSize));
++
++  if ((mSize == 0) || (mSize > (128ULL * 1024 * 1024))) {
++    DEBUG ((DEBUG_ERROR, "[KebabRamDisk] implausible size\n"));
++    return EFI_SUCCESS;
++  }
++
++  ZeroMem (&mMedia, sizeof (mMedia));
++  mMedia.MediaId          = 0;
++  mMedia.RemovableMedia   = FALSE;
++  mMedia.MediaPresent     = TRUE;
++  mMedia.LogicalPartition = FALSE;
++  mMedia.ReadOnly         = TRUE;
++  mMedia.WriteCaching     = FALSE;
++  mMedia.BlockSize        = KEBAB_BLOCK_SIZE;
++  mMedia.IoAlign          = 0;
++  mMedia.LastBlock        = DivU64x32 (mSize, KEBAB_BLOCK_SIZE) - 1;
++
++  mBlockIo.Revision    = EFI_BLOCK_IO_PROTOCOL_REVISION;
++  mBlockIo.Media       = &mMedia;
++  mBlockIo.Reset       = KebabReset;
++  mBlockIo.ReadBlocks  = KebabReadBlocks;
++  mBlockIo.WriteBlocks = KebabWriteBlocks;
++  mBlockIo.FlushBlocks = KebabFlushBlocks;
++
++  Handle = NULL;
++  Status = gBS->InstallMultipleProtocolInterfaces (
++                    &Handle,
++                    &gEfiBlockIoProtocolGuid, &mBlockIo,
++                    &gEfiDevicePathProtocolGuid, &mDevicePath,
++                    NULL
++                    );
++  DEBUG ((DEBUG_ERROR, "[KebabRamDisk] block device installed: %r\n", Status));
++  return EFI_SUCCESS;
++}
+diff --git a/Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/KebabRamDisk.dec b/Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/KebabRamDisk.dec
+new file mode 100644
+index 0000000..d5af543
+--- /dev/null
++++ b/Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/KebabRamDisk.dec
+@@ -0,0 +1,8 @@
++## @file
++#  Package description for the KebabRamDisk UEFI driver.
++##
++[Defines]
++  DEC_SPECIFICATION = 0x00010005
++  PACKAGE_NAME      = KebabRamDisk
++  PACKAGE_GUID      = 5C1B7A2E-3D64-4F18-8C2B-71A0D9E4F632
++  PACKAGE_VERSION   = 1.0
+diff --git a/Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/KebabRamDisk.inf b/Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/KebabRamDisk.inf
+new file mode 100644
+index 0000000..44925de
+--- /dev/null
++++ b/Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/KebabRamDisk.inf
+@@ -0,0 +1,31 @@
++## @file
++#  Publishes the payload image embedded in the firmware device as a block device.
++##
++[Defines]
++  INF_VERSION    = 0x00010005
++  BASE_NAME      = KebabRamDisk
++  FILE_GUID      = 3C4D5E6F-7A8B-49C1-9D2E-0F1A2B3C4D5E
++  MODULE_TYPE    = DXE_DRIVER
++  VERSION_STRING = 1.0
++  ENTRY_POINT    = KebabRamDiskEntry
++
++[Sources]
++  KebabRamDisk.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++
++[LibraryClasses]
++  UefiDriverEntryPoint
++  UefiBootServicesTableLib
++  UefiLib
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++
++[Protocols]
++  gEfiBlockIoProtocolGuid
++  gEfiDevicePathProtocolGuid
++
++[Depex]
++  TRUE
+diff --git a/Platforms/OnePlus/kebabPkg/Include/APRIORI.inc b/Platforms/OnePlus/kebabPkg/Include/APRIORI.inc
+index 6a1e4f9..47947c3 100644
+--- a/Platforms/OnePlus/kebabPkg/Include/APRIORI.inc
++++ b/Platforms/OnePlus/kebabPkg/Include/APRIORI.inc
+@@ -70,26 +70,26 @@ APRIORI DXE {
+   INF EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
+   INF MdeModulePkg/Universal/PrintDxe/PrintDxe.inf
+   INF MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf
+-  INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
++    INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+   INF MdeModulePkg/Universal/HiiDatabaseDxe/HiiDatabaseDxe.inf
+   INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf
+ 
+   INF Binaries/kebab/QcomPkg/Drivers/SPIDxe/SPIDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/AdcDxe/AdcDxe.inf
+-  INF Binaries/kebab/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.inf
++  # INF Binaries/kebab/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.inf   # USB removed: its ExitBootServices handler hangs
+   INF Binaries/kebab/QcomPkg/Drivers/QcomChargerDxe/QcomChargerDxeLA.inf
+   INF Binaries/kebab/QcomPkg/Drivers/ChargerExDxe/ChargerExDxe.inf
+-  INF Binaries/kebab/QcomPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.inf
++  # INF Binaries/kebab/QcomPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.inf   # USB removed: its ExitBootServices handler hangs
+   INF Binaries/kebab/QcomPkg/Drivers/XhciPciEmulationDxe/XhciPciEmulationDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/XhciDxe/XhciDxe.inf
+ 
+-  INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
++  # INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf   # USB removed: its ExitBootServices handler hangs
++  # INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf   # USB removed: its ExitBootServices handler hangs
++  # INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf   # USB removed: its ExitBootServices handler hangs
+ 
+-  INF Binaries/kebab/QcomPkg/Drivers/UsbMsdDxe/UsbMsdDxe.inf
+-  INF Binaries/kebab/QcomPkg/Drivers/UsbDeviceDxe/UsbDeviceDxe.inf
+-  INF Binaries/kebab/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.inf
++  # INF Binaries/kebab/QcomPkg/Drivers/UsbMsdDxe/UsbMsdDxe.inf   # USB removed: its ExitBootServices handler hangs
++  # INF Binaries/kebab/QcomPkg/Drivers/UsbDeviceDxe/UsbDeviceDxe.inf   # USB removed: its ExitBootServices handler hangs
++  # INF Binaries/kebab/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.inf   # USB removed: its ExitBootServices handler hangs
+   INF Binaries/kebab/QcomPkg/Drivers/ButtonsDxe/ButtonsDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/TsensDxe/TsensDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/LimitsDxe/LimitsDxe.inf
+diff --git a/Platforms/OnePlus/kebabPkg/Include/DXE.inc b/Platforms/OnePlus/kebabPkg/Include/DXE.inc
+index 668d255..e005567 100644
+--- a/Platforms/OnePlus/kebabPkg/Include/DXE.inc
++++ b/Platforms/OnePlus/kebabPkg/Include/DXE.inc
+@@ -8,12 +8,12 @@
+   #INF Binaries/kebab/QcomPkg/Drivers/TzDxe/TzDxeLA.inf
+ 
+   INF MdeModulePkg/Universal/WatchdogTimerDxe/WatchdogTimer.inf
+-  INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
++    INF MdeModulePkg/Universal/CapsuleRuntimeDxe/CapsuleRuntimeDxe.inf
+   INF MdeModulePkg/Universal/ReportStatusCodeRouter/RuntimeDxe/ReportStatusCodeRouterRuntimeDxe.inf
+   INF MdeModulePkg/Universal/StatusCodeHandler/RuntimeDxe/StatusCodeHandlerRuntimeDxe.inf
+   INF MdeModulePkg/Universal/Variable/RuntimeDxe/VariableRuntimeDxe.inf
+   INF EmbeddedPkg/EmbeddedMonotonicCounter/EmbeddedMonotonicCounter.inf
+-  INF EmbeddedPkg/SimpleTextInOutSerial/SimpleTextInOutSerial.inf
++  # INF EmbeddedPkg/SimpleTextInOutSerial/SimpleTextInOutSerial.inf   # bisect: suspected ExitBootServices hang
+   INF MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf
+   INF EmbeddedPkg/RealTimeClockRuntimeDxe/RealTimeClockRuntimeDxe.inf
+   INF EmbeddedPkg/MetronomeDxe/MetronomeDxe.inf
+@@ -56,7 +56,7 @@
+   INF Binaries/kebab/QcomPkg/Drivers/SPIDxe/SPIDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/SPMIDxe/SPMIDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/SdccDxe/SdccDxe.inf
+-  INF Binaries/kebab/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
++  INF Binaries/kebab/QcomPkg/Drivers/UFSDxe/UFSDxe.inf   # KEBAB: re-enabled to take UFS over in firmware
+   INF Binaries/kebab/QcomPkg/Drivers/TLMMDxe/TLMMDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/FeatureEnablerDxe/FeatureEnablerDxe.inf
+ 
+@@ -71,23 +71,23 @@
+   INF Binaries/kebab/QcomPkg/Drivers/PmicDxe/PmicDxeLa.inf
+   INF Binaries/kebab/QcomPkg/Drivers/ChargerExDxe/ChargerExDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/QcomChargerDxe/QcomChargerDxeLA.inf
+-  INF Binaries/kebab/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.inf
++  # INF Binaries/kebab/QcomPkg/Drivers/UsbPwrCtrlDxe/UsbPwrCtrlDxe.inf   # USB removed: its ExitBootServices handler hangs
+   INF Binaries/kebab/QcomPkg/Drivers/AdcDxe/AdcDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/TsensDxe/TsensDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/LimitsDxe/LimitsDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/DDRInfoDxe/DDRInfoDxe.inf
+-  INF Binaries/kebab/QcomPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.inf
++  # INF Binaries/kebab/QcomPkg/Drivers/UsbfnDwc3Dxe/UsbfnDwc3Dxe.inf   # USB removed: its ExitBootServices handler hangs
+   INF Binaries/kebab/QcomPkg/Drivers/XhciPciEmulationDxe/XhciPciEmulationDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/XhciDxe/XhciDxe.inf
+ 
+-  INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf
+-  INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
++  # INF MdeModulePkg/Bus/Usb/UsbBusDxe/UsbBusDxe.inf   # USB removed: its ExitBootServices handler hangs
++  # INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf   # USB removed: its ExitBootServices handler hangs
++  # INF MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf   # USB removed: its ExitBootServices handler hangs
+ 
+-  INF Binaries/kebab/QcomPkg/Drivers/UsbMsdDxe/UsbMsdDxe.inf
+-  INF Binaries/kebab/QcomPkg/Drivers/UsbDeviceDxe/UsbDeviceDxe.inf
+-  INF Binaries/kebab/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.inf
+-  INF Binaries/kebab/QcomPkg/Drivers/UsbInitDxe/UsbInitDxe.inf
++  # INF Binaries/kebab/QcomPkg/Drivers/UsbMsdDxe/UsbMsdDxe.inf   # USB removed: its ExitBootServices handler hangs
++  # INF Binaries/kebab/QcomPkg/Drivers/UsbDeviceDxe/UsbDeviceDxe.inf   # USB removed: its ExitBootServices handler hangs
++  # INF Binaries/kebab/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.inf   # USB removed: its ExitBootServices handler hangs
++  # INF Binaries/kebab/QcomPkg/Drivers/UsbInitDxe/UsbInitDxe.inf   # USB removed: its ExitBootServices handler hangs
+   INF Binaries/kebab/QcomPkg/Drivers/HashDxe/HashDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/CipherDxe/CipherDxe.inf
+   INF Binaries/kebab/QcomPkg/Drivers/MacDxe/MacDxe.inf
+diff --git a/Platforms/OnePlus/kebabPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c b/Platforms/OnePlus/kebabPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c
+index 904ee6e..3ae28da 100644
+--- a/Platforms/OnePlus/kebabPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c
++++ b/Platforms/OnePlus/kebabPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c
+@@ -23,7 +23,7 @@ gConfigurationDescriptor[] = {
+   {"Sdc1GpioConfigOff", 0xA00},
+   {"Sdc2GpioConfigOff", 0xA00},
+   {"EnableSDHCSwitch", 0x1},
+-  {"EnableUfsIOC", 0},
++  {"EnableUfsIOC", 1},
+   {"UfsSmmuConfigForOtherBootDev", 1},
+   {"SecurityFlag", 0xC4},
+   {"EnableLogFsSyncInRetail", 0x0},
+diff --git a/Platforms/OnePlus/kebabPkg/Library/MemoryMapLib/MemoryMapLib.c b/Platforms/OnePlus/kebabPkg/Library/MemoryMapLib/MemoryMapLib.c
+index 1e6d666..43bcdc4 100644
+--- a/Platforms/OnePlus/kebabPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/OnePlus/kebabPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -23,6 +23,9 @@ gMemoryDescriptor[] = {
+   {"UEFI Stack",       0x9FF90000, 0x00040000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN},
+   {"Log Buffer",       0x9FFF7000, 0x00008000, AddMem, SYS_MEM, SYS_MEM_CAP, RtData, WRITE_BACK_XN},
+   {"Info Blk",         0x9FFFF000, 0x00001000, AddMem, SYS_MEM, SYS_MEM_CAP, RtData, WRITE_BACK_XN},
++  {"Kebab FwLog",      0xF44C0000, 0x00040000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
++  {"Kebab UFS DMA 233", 0x94000000, 0x00010000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
++  {"Kebab UFS DMA",    0x93000000, 0x00010000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+   {"Kernel",           0xA0000000, 0x10000000, AddMem, MEM_RES, SYS_MEM_CAP, Reserv, WRITE_BACK_XN},
+   {"DXE Heap",         0xB0000000, 0x04500000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+ 
+diff --git a/Platforms/OnePlus/kebabPkg/README.md b/Platforms/OnePlus/kebabPkg/README.md
+new file mode 100644
+index 0000000..88458fc
+--- /dev/null
++++ b/Platforms/OnePlus/kebabPkg/README.md
+@@ -0,0 +1,24 @@
++# kebabPkg — OnePlus 8T (kebab, SM8250)
++
++Platform package for the OnePlus 8T inside the firmware tree. The device
++repository is [UniXNU-kebab](https://github.com/chizuki67889/UniXNU-kebab); this
++package only carries the firmware side.
++
++What this fork adds to Mu-Silicium for kebab:
++
++| Component | Purpose |
++| --- | --- |
++| `Driver/KebabBootLog` | 32-byte boot checkpoint ring the kernel reads |
++| `Driver/KebabRamDisk` | exposes the payload FAT image as a RAM disk |
++| `SiliciumPkg/Drivers/KebabFwLogDxe` | firmware log ring, printed by XNU |
++| `SiliciumPkg/Drivers/KebabRpmhProbeDxe` | locates the RPMh protocol and prints its vtable |
++| `SiliciumPkg/Drivers/KebabUfsClockDxe` | UFS GDSC, branch clocks, RCG roots, SMMU stream re-open, and the vendor QMP v4 PHY bring-up |
++
++`KebabUfsClockDxe` exists because XNU cannot do that work itself: a store to
++`REG_UFS_CFG1` never retires once the QSERDES PLL is reset, `phy+0x0d80` cannot
++be read, and UIC DME commands wedge the controller. Running
++`ufs_qcom_power_up_sequence()` here is what brought the link up on 2026-12-13;
++`pcs raw 1 ready 1 at 0 ms` in the log is that result.
++
++The FDF leaves the payload as a raw region named `kebab-payload-mbr.img`; the
++device packaging step writes the real file there before the firmware build.
+diff --git a/Platforms/OnePlus/kebabPkg/kebab.dsc b/Platforms/OnePlus/kebabPkg/kebab.dsc
+index 767231c..1eee602 100644
+--- a/Platforms/OnePlus/kebabPkg/kebab.dsc
++++ b/Platforms/OnePlus/kebabPkg/kebab.dsc
+@@ -24,6 +24,7 @@
+   SKUID_IDENTIFIER               = DEFAULT
+   FLASH_DEFINITION               = kebabPkg/kebab.fdf
+   USE_CUSTOM_DISPLAY_DRIVER      = 0
++  USE_UART                       = 0
+ 
+   #
+   # 0 = SM8250
+@@ -35,6 +36,7 @@
+ !include KonaPkg/KonaPkg.dsc.inc
+ 
+ [PcdsFixedAtBuild]
++
+   #
+   # DDR Memory
+   #
+@@ -79,7 +81,33 @@
+   ConfigurationMapLib|kebabPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf
+ 
+ [Components]
++  SiliciumPkg/Drivers/KebabFwLogDxe/KebabFwLogDxe.inf
++  SiliciumPkg/Drivers/KebabRpmhProbeDxe/KebabRpmhProbeDxe.inf
++  SiliciumPkg/Drivers/KebabUfsClockDxe/KebabUfsClockDxe.inf
+   #
+   # ACPI Tables
+   #
+   kebab/AcpiTables.inf
++
++[LibraryClasses]
++  UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++  FileExplorerLib|MdeModulePkg/Library/FileExplorerLib/FileExplorerLib.inf
++  AdvancedLoggerLib|AdvLoggerPkg/Library/AdvancedLoggerLib/Dxe/AdvancedLoggerLib.inf
++  AdvancedLoggerAccessLib|AdvLoggerPkg/Library/AdvancedLoggerAccessLib/AdvancedLoggerAccessLib.inf
++  QrEncoderLib|MsGraphicsPkg/Library/QrEncoderLib/QrEncoderLib.inf
++  FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
++  HobLib|MdePkg/Library/DxeHobLib/DxeHobLib.inf
++
++[Packages]
++  UniXNUPkg/UniXNUPkg.dec
++  AdvLoggerPkg/AdvLoggerPkg.dec
++  MsGraphicsPkg/MsGraphicsPkg.dec
++
++[Components]
++  UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
++  UniXNUPkg/Application/UniXNU/UniXNU.inf
++  UniXNUPkg/Driver/AdvancedLogDxe/AdvancedLogDxe.inf
++  DarwinBootPkg/Driver/DarwinBoot.inf
++  # UniXNUPkg/Driver/FsProbe/FsProbe.inf   # diagnostic, halts on purpose
++  # MdeModulePkg/Universal/Disk/RamDiskDxe/RamDiskDxe.inf   # registers an ExitBootServices handler and is unused
++  kebabPkg/Driver/KebabRamDisk/KebabRamDisk.inf
+diff --git a/Platforms/OnePlus/kebabPkg/kebab.fdf b/Platforms/OnePlus/kebabPkg/kebab.fdf
+index 171876d..7c4c357 100644
+--- a/Platforms/OnePlus/kebabPkg/kebab.fdf
++++ b/Platforms/OnePlus/kebabPkg/kebab.fdf
+@@ -43,10 +43,14 @@ NumBlocks     = $(FD_BLOCKS)
+ #
+ ################################################################################
+ 
+-0x00000000|$(FD_SIZE)
++0x00000000|0x00300000
+ gArmTokenSpaceGuid.PcdFvBaseAddress|gArmTokenSpaceGuid.PcdFvSize
+ FV = FVMAIN_COMPACT
+ 
++0x00300000|0x4300000
++FILE = kebab-payload-mbr.img
++
++
+ ################################################################################
+ #
+ # FV Section
+@@ -80,7 +84,11 @@ READ_LOCK_CAP      = TRUE
+ READ_LOCK_STATUS   = TRUE
+ 
+   !include Include/APRIORI.inc
+-  !include Include/DXE.inc
++  INF SiliciumPkg/Drivers/KebabFwLogDxe/KebabFwLogDxe.inf
++INF SiliciumPkg/Drivers/KebabRpmhProbeDxe/KebabRpmhProbeDxe.inf
++INF SiliciumPkg/Drivers/KebabUfsClockDxe/KebabUfsClockDxe.inf
++
++!include Include/DXE.inc
+   !include Include/RAW.inc
+ 
+   # RAM Manager
+@@ -102,6 +110,17 @@ READ_LOCK_STATUS   = TRUE
+   #  SECTION UI = "DeviceTreeBlob"
+   #}
+ 
++  #
++  # UniXNU boot manager
++  #
++  INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
++  INF DarwinBootPkg/Driver/DarwinBoot.inf
++  INF UniXNUPkg/Driver/AdvancedLogDxe/AdvancedLogDxe.inf
++  INF UniXNUPkg/Application/UniXNU/UniXNU.inf
++  # FsProbe disabled
++  # INF MdeModulePkg/Universal/Disk/RamDiskDxe/RamDiskDxe.inf
++  INF kebabPkg/Driver/KebabRamDisk/KebabRamDisk.inf
++
+   !include QcomPkg/Extra.fdf.inc
+ 
+ [FV.FVMAIN_COMPACT]
+@@ -124,6 +143,10 @@ READ_LOCK_STATUS   = TRUE
+ 
+   INF SiliciumPkg/Sec/Sec.inf
+ 
++  # Payload FAT image, split because an FFS file is limited to 0xFFFFFF bytes.
++  # Payload FAT image, uncompressed so the RAM disk can point at it directly.
++
++
+   FILE FV_IMAGE = 9E21FD93-9C72-4c15-8C4B-E77F1DB2D792 {
+     SECTION GUIDED EE4E5898-3914-4259-9D6E-DC7BD79403CF PROCESSING_REQUIRED = TRUE {
+       SECTION FV_IMAGE = FVMAIN
+diff --git a/Resources/Configs/kebab.toml b/Resources/Configs/kebab.toml
+index 8191aaf..4d6339c 100755
+--- a/Resources/Configs/kebab.toml
++++ b/Resources/Configs/kebab.toml
+@@ -9,7 +9,7 @@ requires_kernel_header = true
+ #
+ [uefi_fd]
+ base = 0x9FC00000
+-size = 0x300000
++size = 0x4600000
+ 
+ #
+ # Android Boot Image Kernel Configs
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/KebabFwLogDxe/KebabFwLogDxe.c b/Silicon/Silicium/SiliciumPkg/Drivers/KebabFwLogDxe/KebabFwLogDxe.c
+new file mode 100644
+index 0000000..604b96d
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/KebabFwLogDxe/KebabFwLogDxe.c
+@@ -0,0 +1,52 @@
++/** @file
++  Kebab firmware log reservation.
++
++  Reserves KEBAB_FWLOG_PA as EfiReservedMemoryType and marks it with the KFLG
++  magic, so the framebuffer serial port library may start appending and the
++  kernel can find the buffer at a fixed physical address.
++
++  This is read/write memory only: no RPMh/RSC access, no protocol calls.
++**/
++#include <Uefi.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/DebugLib.h>
++#include <KebabFwLog.h>
++
++EFI_STATUS
++EFIAPI
++KebabFwLogDxeEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS            Status;
++  EFI_PHYSICAL_ADDRESS  Address;
++  KEBAB_FWLOG           *Log;
++
++  Address = KEBAB_FWLOG_PA;
++  Status  = gBS->AllocatePages (AllocateAddress, EfiReservedMemoryType,
++                  KEBAB_FWLOG_PAGES, &Address);
++  if (EFI_ERROR (Status)) {
++    //
++    // Expected: MemoryMapLib describes this range as EfiReservedMemoryType
++    // ("Kebab FwLog"), so the page already belongs to us and AllocatePages
++    // cannot hand it out.  The descriptor is the contract; carrying on is what
++    // makes the ring visible (bailing out here is the 0x9FF00000 bug).
++    //
++    DEBUG ((DEBUG_ERROR,
++      "[KFLG] %lx already reserved by the memory map (%r); using it\n",
++      (UINT64)KEBAB_FWLOG_PA, Status));
++  }
++
++  Log = (KEBAB_FWLOG *)(UINTN)Address;
++  Log->Magic = 0;
++  Log->Size  = KEBAB_FWLOG_DATA_SIZE;
++  Log->Head  = 0;
++  __atomic_thread_fence (__ATOMIC_SEQ_CST);
++  Log->Magic = KEBAB_FWLOG_MAGIC;
++
++  DEBUG ((DEBUG_ERROR,
++    "[KFLG] reserved %lx size %x, log starts here\n",
++    (UINT64)Address, KEBAB_FWLOG_DATA_SIZE));
++  return EFI_SUCCESS;
++}
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/KebabFwLogDxe/KebabFwLogDxe.inf b/Silicon/Silicium/SiliciumPkg/Drivers/KebabFwLogDxe/KebabFwLogDxe.inf
+new file mode 100644
+index 0000000..56243d2
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/KebabFwLogDxe/KebabFwLogDxe.inf
+@@ -0,0 +1,25 @@
++## @file
++#  Kebab firmware log reservation driver.
++##
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = KebabFwLogDxe
++  FILE_GUID                      = 8b2f4c61-7d3e-4a59-9c80-2f6d1e5b7a93
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = KebabFwLogDxeEntry
++
++[Sources]
++  KebabFwLogDxe.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
++
++[LibraryClasses]
++  UefiDriverEntryPoint
++  UefiBootServicesTableLib
++  DebugLib
++
++[Depex]
++  TRUE
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/KebabRpmhProbeDxe/KebabRpmhProbeDxe.c b/Silicon/Silicium/SiliciumPkg/Drivers/KebabRpmhProbeDxe/KebabRpmhProbeDxe.c
+new file mode 100644
+index 0000000..6d15743
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/KebabRpmhProbeDxe/KebabRpmhProbeDxe.c
+@@ -0,0 +1,364 @@
++/** @file
++  Kebab RPMh probe (read-only).
++
++  Locates the RPMh protocol published by RpmhDxe and answers the two questions
++  the earlier probe could not:
++
++    - Is the interface pointer itself the function table, or does it point at
++      a structure whose first words point somewhere else?  The first eight raw
++      64-bit words at the interface are printed as rva= or not-code, then the
++      interface is dumped as a table, then word[0] and word[1] are dumped as
++      candidate tables when they resolve inside the owning image.
++    - Does the picture change between the 5 s timer and EndOfDxe?  Every dump
++      carries the tag "t5" or "eod" so the two can be compared line by line.
++
++  The GUID, the LocateProtocol status and the interface pointer are printed on
++  every dump, including a failed locate.  The owning loaded image is resolved
++  once and its base and size are cached; no pointer classification enumerates
++  handles again.
++
++  Nothing is written to RPMh/RSC and no protocol function is called.
++
++  Output uses DEBUG at ERROR level: the platform sets
++  PcdDebugPrintErrorLevel to 0x80000000, so only errors are emitted.
++**/
++#include <Uefi.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/DebugLib.h>
++#include <Protocol/LoadedImage.h>
++#include <Guid/EventGroup.h>
++
++#define KRP_RAW_WORDS   8u
++#define KRP_TABLE_MAX   64u
++#define KRP_TIMER_5S    50000000ULL   /* 5 s in 100 ns units */
++
++STATIC EFI_GUID mKebabRpmhProtocolGuid = {
++  0xe1d0b573, 0xf29f, 0x495d,
++  { 0x93, 0x52, 0xca, 0x0d, 0xd4, 0x2a, 0x0a, 0x74 }
++};
++
++STATIC EFI_EVENT mTimerEvent;
++STATIC EFI_EVENT mEndOfDxeEvent;
++
++STATIC UINT64  mImageBase;
++STATIC UINT64  mImageSize;
++STATIC BOOLEAN mImageResolved;
++
++/**
++  Classify Address against the cached owning image.
++
++  @param[in]  Address  Value to classify.
++  @param[out] Rva      Image-relative offset when the function returns TRUE.
++
++  @retval TRUE   Address lies inside the cached image.
++  @retval FALSE  It does not, or no image has been resolved yet.
++**/
++STATIC
++BOOLEAN
++KrpRvaOf (
++  IN  UINT64  Address,
++  OUT UINT64  *Rva
++  )
++{
++  if (!mImageResolved || Address < mImageBase) {
++    return FALSE;
++  }
++  if (Address - mImageBase >= mImageSize) {
++    return FALSE;
++  }
++  *Rva = Address - mImageBase;
++  return TRUE;
++}
++
++/**
++  Resolve and cache the loaded image that owns Interface.
++
++  The handle list is walked at most once per successful resolution; every
++  later address test uses mImageBase/mImageSize only.
++
++  @param[in] Interface  Protocol interface pointer.
++  @param[in] Tag        "t5" or "eod", for the error line only.
++**/
++STATIC
++VOID
++KrpResolveImage (
++  IN VOID         *Interface,
++  IN CONST CHAR8  *Tag
++  )
++{
++  EFI_STATUS  Status;
++  EFI_HANDLE  *Handles;
++  UINTN       HandleCount;
++  UINTN       Index;
++  UINT64      Address;
++
++  if (mImageResolved) {
++    return;
++  }
++
++  Address     = (UINT64)(UINTN)Interface;
++  Handles     = NULL;
++  HandleCount = 0;
++  Status = gBS->LocateHandleBuffer (
++                  ByProtocol,
++                  &gEfiLoadedImageProtocolGuid,
++                  NULL,
++                  &HandleCount,
++                  &Handles
++                  );
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "KRP: %a cannot enumerate loaded images: %r\n",
++      Tag, Status));
++    return;
++  }
++
++  for (Index = 0; Index < HandleCount; Index++) {
++    EFI_LOADED_IMAGE_PROTOCOL  *Image;
++    UINT64                     Base;
++    UINT64                     Size;
++
++    Image  = NULL;
++    Status = gBS->HandleProtocol (Handles[Index], &gEfiLoadedImageProtocolGuid,
++                    (VOID **)&Image);
++    if (EFI_ERROR (Status) || Image == NULL ||
++        Image->ImageBase == NULL || Image->ImageSize == 0) {
++      continue;
++    }
++    Base = (UINT64)(UINTN)Image->ImageBase;
++    Size = (UINT64)Image->ImageSize;
++    if (Address >= Base && Address - Base < Size) {
++      mImageBase     = Base;
++      mImageSize     = Size;
++      mImageResolved = TRUE;
++      break;
++    }
++  }
++
++  FreePool (Handles);
++
++  if (!mImageResolved) {
++    DEBUG ((DEBUG_ERROR,
++      "KRP: %a interface 0x%lx is not inside any loaded image\n",
++      Tag, Address));
++  }
++}
++
++/**
++  Number of 64-bit entries that may be read from Table without leaving the
++  owning image.  Outside a known image the probe still reads the requested
++  maximum, which is what makes an unexpected pointer visible.
++
++  @param[in] Table  Candidate table pointer.
++
++  @return Entry count, never more than KRP_TABLE_MAX.
++**/
++STATIC
++UINT32
++KrpEntryCount (
++  IN UINT64  Table
++  )
++{
++  UINT64  Rva;
++  UINT64  Bytes;
++
++  if (!KrpRvaOf (Table, &Rva)) {
++    return KRP_TABLE_MAX;
++  }
++  Bytes = mImageSize - Rva;
++  if (Bytes / sizeof (UINT64) < KRP_TABLE_MAX) {
++    return (UINT32)(Bytes / sizeof (UINT64));
++  }
++  return KRP_TABLE_MAX;
++}
++
++/**
++  Print one 64-bit entry as "rva=" or "not-code".
++
++  @param[in] Tag    Dump tag.
++  @param[in] Table  Table name, e.g. "raw", "iface" or "cand[0]".
++  @param[in] Index  Entry index.
++  @param[in] Value  Entry value.
++**/
++STATIC
++VOID
++KrpPrintEntry (
++  IN CONST CHAR8  *Tag,
++  IN CONST CHAR8  *Table,
++  IN UINT32       Index,
++  IN UINT64       Value
++  )
++{
++  UINT64  Rva;
++
++  if (KrpRvaOf (Value, &Rva)) {
++    DEBUG ((DEBUG_ERROR, "KRP: %a %a[%u] 0x%lx rva=0x%lx\n",
++      Tag, Table, Index, Value, Rva));
++  } else {
++    DEBUG ((DEBUG_ERROR, "KRP: %a %a[%u] 0x%lx not-code\n",
++      Tag, Table, Index, Value));
++  }
++}
++
++/**
++  Dump the protocol once under the given tag.
++
++  @param[in] Tag  "t5" for the timer dump, "eod" for EndOfDxe.
++**/
++STATIC
++VOID
++KrpDump (
++  IN CONST CHAR8  *Tag
++  )
++{
++  EFI_STATUS  Status;
++  VOID        *Interface;
++  UINT64      Words[KRP_RAW_WORDS];
++  UINT64      Table;
++  UINT64      Rva;
++  UINT32      Index;
++  UINT32      Candidate;
++  UINT32      Entry;
++  UINT32      Count;
++
++  Interface = NULL;
++  Status = gBS->LocateProtocol (&mKebabRpmhProtocolGuid, NULL, &Interface);
++  DEBUG ((DEBUG_ERROR, "KRP: %a guid=%g status=%r (0x%lx) iface=0x%lx\n",
++    Tag, &mKebabRpmhProtocolGuid, Status, (UINT64)Status,
++    (UINT64)(UINTN)Interface));
++  if (EFI_ERROR (Status) || Interface == NULL) {
++    DEBUG ((DEBUG_ERROR, "KRP: %a locate failed, nothing to dump\n", Tag));
++    return;
++  }
++
++  KrpResolveImage (Interface, Tag);
++
++  if (mImageResolved) {
++    DEBUG ((DEBUG_ERROR, "KRP: %a image base=0x%lx size=0x%lx\n",
++      Tag, mImageBase, mImageSize));
++    if (KrpRvaOf ((UINT64)(UINTN)Interface, &Rva)) {
++      DEBUG ((DEBUG_ERROR, "KRP: %a iface rva=0x%lx\n", Tag, Rva));
++    } else {
++      DEBUG ((DEBUG_ERROR, "KRP: %a iface is outside the cached image\n",
++        Tag));
++    }
++  } else {
++    DEBUG ((DEBUG_ERROR,
++      "KRP: %a image=unknown, no pointer can be classified as code\n", Tag));
++  }
++
++  DEBUG ((DEBUG_ERROR, "KRP: %a raw words (8)\n", Tag));
++  for (Index = 0; Index < KRP_RAW_WORDS; Index++) {
++    Words[Index] = ((UINT64 *)Interface)[Index];
++    KrpPrintEntry (Tag, "raw", Index, Words[Index]);
++  }
++
++  Count = KrpEntryCount ((UINT64)(UINTN)Interface);
++  DEBUG ((DEBUG_ERROR, "KRP: %a iface as table, %u entries\n", Tag, Count));
++  for (Index = 0; Index < Count; Index++) {
++    KrpPrintEntry (Tag, "iface", Index, ((UINT64 *)Interface)[Index]);
++  }
++
++  /*
++   * The whole point of the raw dump: if word[0] or word[1] points at another
++   * table, dump that table as well instead of assuming it is a function.
++   */
++  for (Candidate = 0; Candidate < 2; Candidate++) {
++    Table = Words[Candidate];
++    if (!KrpRvaOf (Table, &Rva)) {
++      DEBUG ((DEBUG_ERROR, "KRP: %a cand[%u] 0x%lx not-code, skipped\n",
++        Tag, Candidate, Table));
++      continue;
++    }
++    Count = KrpEntryCount (Table);
++    DEBUG ((DEBUG_ERROR,
++      "KRP: %a cand[%u] table=0x%lx rva=0x%lx entries=%u\n",
++      Tag, Candidate, Table, Rva, Count));
++    for (Entry = 0; Entry < Count; Entry++) {
++      KrpPrintEntry (Tag, Candidate == 0 ? "cand[0]" : "cand[1]", Entry,
++        ((UINT64 *)Table)[Entry]);
++    }
++  }
++}
++
++/**
++  One-shot timer notification: dump as "t5".
++**/
++STATIC
++VOID
++EFIAPI
++KrpTimerNotify (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  gBS->CloseEvent (Event);
++  mTimerEvent = NULL;
++  KrpDump ("t5");
++}
++
++/**
++  EndOfDxe event-group notification: dump as "eod".
++**/
++STATIC
++VOID
++EFIAPI
++KrpEndOfDxeNotify (
++  IN EFI_EVENT  Event,
++  IN VOID       *Context
++  )
++{
++  KrpDump ("eod");
++}
++
++/**
++  Arm both dumps: a 5 s one-shot timer and the EndOfDxe event group.
++
++  @param[in] ImageHandle  Standard DXE entry parameter.
++  @param[in] SystemTable  Standard DXE entry parameter.
++
++  @retval EFI_SUCCESS  Both dumps are at least attempted.
++  @retval Others       The timer could not be created or armed.
++**/
++EFI_STATUS
++EFIAPI
++KebabRpmhProbeEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  EFI_STATUS  Status;
++
++  Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, KrpTimerNotify, NULL,
++                  &mTimerEvent);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "KRP: CreateEvent(timer) failed: %r\n", Status));
++    return Status;
++  }
++
++  Status = gBS->SetTimer (mTimerEvent, TimerRelative, KRP_TIMER_5S);
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "KRP: SetTimer failed: %r\n", Status));
++    gBS->CloseEvent (mTimerEvent);
++    mTimerEvent = NULL;
++    return Status;
++  }
++
++  Status = gBS->CreateEventEx (
++                  EVT_NOTIFY_SIGNAL,
++                  TPL_CALLBACK,
++                  KrpEndOfDxeNotify,
++                  NULL,
++                  &gEfiEndOfDxeEventGroupGuid,
++                  &mEndOfDxeEvent
++                  );
++  if (EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "KRP: CreateEventEx(EndOfDxe) failed: %r\n",
++      Status));
++    /* The t5 dump still runs; say that eod is missing and keep the probe. */
++  }
++
++  DEBUG ((DEBUG_ERROR, "KRP: probe armed: t5 in 5 s, eod on EndOfDxe\n"));
++  return EFI_SUCCESS;
++}
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/KebabRpmhProbeDxe/KebabRpmhProbeDxe.inf b/Silicon/Silicium/SiliciumPkg/Drivers/KebabRpmhProbeDxe/KebabRpmhProbeDxe.inf
+new file mode 100644
+index 0000000..57d3e38
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/KebabRpmhProbeDxe/KebabRpmhProbeDxe.inf
+@@ -0,0 +1,41 @@
++## @file
++#  Kebab RPMh probe (read-only).
++#
++#  Prints the RPMh protocol GUID, LocateProtocol status and interface pointer,
++#  resolves the owning loaded image once (base and size), dumps the first
++#  eight raw 64-bit words and up to 64 table entries as rva=/not-code, then
++#  dumps word[0]/word[1] as candidate tables when they resolve inside the
++#  image.  Runs twice: a 5 s timer ("t5") and EndOfDxe ("eod").
++#
++#  Calls no protocol function and writes no RPMh/RSC register.
++##
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = KebabRpmhProbeDxe
++  FILE_GUID                      = 7f1e2d34-5a6b-4c8d-9e0f-1a2b3c4d5e6f
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = KebabRpmhProbeEntry
++
++[Sources]
++  KebabRpmhProbeDxe.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++
++[LibraryClasses]
++  UefiDriverEntryPoint
++  UefiBootServicesTableLib
++  UefiLib
++  MemoryAllocationLib
++  DebugLib
++
++[Protocols]
++  gEfiLoadedImageProtocolGuid
++
++[Guids]
++  gEfiEndOfDxeEventGroupGuid
++
++[Depex]
++  TRUE
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/KebabUfsClockDxe/KebabUfsClockDxe.c b/Silicon/Silicium/SiliciumPkg/Drivers/KebabUfsClockDxe/KebabUfsClockDxe.c
+new file mode 100755
+index 0000000..ed74213
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/KebabUfsClockDxe/KebabUfsClockDxe.c
+@@ -0,0 +1,356 @@
++/** @file
++  Kebab UFS clock bring-up (firmware side).
++
++  XNU cannot touch the UFS RCG roots: raising CMD.UPDATE wedges the interconnect
++  on the very next read of the same register, at every parent configuration and
++  with HW_CLK_CTRL untouched.  This driver performs the same programming from DXE
++  instead, where the clock controller is driven through the platform's own
++  RPMh/clock environment.
++
++  It is write-then-wait only: after UPDATE the RCG register is not read back,
++  because that read is what stalls.  The outcome is observed later from XNU
++  (KebabRpmhProbeDxe style logging plus the kebab_ufs GCC probe).
++
++  Register facts, all from the vendor kernel through
++  drivers/Sm8250Ufs/Sm8250Facts.h of the sibling port:
++    GCC base            0x00100000
++    UFS PHY GDSC        0x77004   bit0 SW_COLLAPSE, bit31 PWR_ON
++    UFS branches        0x77010 0x77018 0x7701c 0x77020 0x7705c 0x77064
++                        0x7709c 0x770b8 0x770cc   (bit0 enable, bit1 hw gate)
++    RCG roots           0x77024 0x7706c 0x77084 (parent map_0: BI_TCXO 0,
++                        GPLL0_OUT_MAIN 1, GPLL0_OUT_EVEN 6) and 0x770a0
++                        (map_3: BI_TCXO 0)
++    CMD_RCGR            bit0 UPDATE, bit1 ROOT_EN, bit31 ROOT_OFF
++    CFG_RCGR            [4:0] SRC_DIV, [10:8] SRC_SEL
++**/
++#include <Uefi.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/DebugLib.h>
++#include <Library/IoLib.h>
++
++#define KEBAB_GCC_BASE        0x00100000ULL
++#define KEBAB_PHY_BASE        0x01D87000ULL
++#define KEBAB_UFS_HC_BASE     0x01D84000ULL
++#define KEBAB_UFS_CFG1        0x0DC
++#define KEBAB_UFS_HCE         0x034
++#define KEBAB_UFS_HCS         0x030
++#define KEBAB_UFS_PHY_SOFT_RESET  (1U << 1)
++#define KEBAB_UFS_QUNIPRO_SEL     (1U << 0)
++#define KEBAB_PHY_POWER_DOWN  0x0C04
++#define KEBAB_PHY_SW_RESET    0x0C08
++#define KEBAB_PHY_START       0x0C00
++#define KEBAB_PHY_PCS_READY   0x0D80
++#define KEBAB_PHY_RX0_IF_MODE 0x0734
++#define KEBAB_UFS_HCS         0x030
++#define KEBAB_UFS_HCE         0x034
++#define KEBAB_UFS_IS          0x020
++#define KEBAB_UFS_UIC_CMD     0x090
++#define KEBAB_UFS_UIC_ARG1    0x094
++#define KEBAB_UFS_UIC_ARG2    0x098
++#define KEBAB_UFS_UIC_ARG3    0x09C
++#define KEBAB_UFS_IS_UCCS     (1U << 10)
++#define KEBAB_UFS_HCS_UIC_READY  (1U << 4)
++
++#define KEBAB_UIC_DME_GET     0x01
++#define KEBAB_UIC_DME_SET     0x02
++#define KEBAB_UIC_DME_ENABLE  0x12
++#define KEBAB_UIC_DME_RESET   0x14
++
++/* UniPro MIB attributes, from the vendor ufs-qcom.h and the UniPro spec. */
++#define KEBAB_MIB_PA_LOCAL_TX_LCC_ENABLE   0x0026
++#define KEBAB_MIB_DME_VS_CORE_CLK_CTRL     0xD002
++#define KEBAB_MIB_PA_VS_CORE_CLK_40NS      0x9007
++
++#define KEBAB_PHY_RX1_IF_MODE 0x0B34
++
++/* apps-SMMU (sm8250: iommu@15000000), layout from QcomPkg ArmSmmuDetachLib. */
++#define KEBAB_SMMU_BASE        0x15000000ULL
++#define KEBAB_SMMU_ID0         0x020
++#define KEBAB_SMMU_SMR(n)      (0x800 + ((n) * 4))
++#define KEBAB_SMMU_S2CR(n)     (0xC00 + ((n) * 4))
++#define KEBAB_SMMU_SMR_VALID   (1U << 31)
++#define KEBAB_SMMU_S2CR_BYPASS (1U << 16)
++#define KEBAB_SMMU_TLBIALLNSNH 0x070
++#define KEBAB_SMMU_STLBGSTATUS 0x074
++
++
++#define KEBAB_RCG_CMD(off)   (KEBAB_GCC_BASE + (off))
++#define KEBAB_RCG_CFG(off)   (KEBAB_GCC_BASE + (off) + 4)
++
++/* Vendor QMP v4 calibration tables (phy-qcom-ufs-qmp-v4.h), offsets in the PHY window. */
++STATIC CONST UINT32  KebabPhyRateA[76][2] = {
++	{ 0xC04, 0x01 }, { 0x094, 0xD9 }, { 0x158, 0x11 }, { 0x15C, 0x00 }, { 0x0A4, 0x01 }, 
++	{ 0x10C, 0x02 }, { 0x058, 0x0F }, { 0x124, 0x00 }, { 0x1BC, 0x11 }, { 0x0BC, 0x82 }, 
++	{ 0x074, 0x06 }, { 0x07C, 0x16 }, { 0x084, 0x36 }, { 0x0AC, 0xFF }, { 0x0B0, 0x0C }, 
++	{ 0x1AC, 0xAC }, { 0x1B0, 0x1E }, { 0x0C4, 0x98 }, { 0x078, 0x06 }, { 0x080, 0x16 }, 
++	{ 0x088, 0x36 }, { 0x0B4, 0x32 }, { 0x0B8, 0x0F }, { 0x1B4, 0xDD }, { 0x1B8, 0x23 }, 
++	{ 0x4D8, 0x06 }, { 0x4DC, 0x03 }, { 0x4E0, 0x01 }, { 0x4E4, 0x00 }, { 0x484, 0xE5 }, 
++	{ 0x4B8, 0x0C }, { 0x720, 0x24 }, { 0x71C, 0x0F }, { 0x724, 0x1E }, { 0x728, 0x18 }, 
++	{ 0x630, 0x0A }, { 0x634, 0x5A }, { 0x644, 0xF1 }, { 0x63C, 0x80 }, { 0x648, 0x81 }, 
++	{ 0x608, 0x0E }, { 0x614, 0x04 }, { 0x680, 0x6F }, { 0x6E8, 0x04 }, { 0x6EC, 0x00 }, 
++	{ 0x6F0, 0x09 }, { 0x6F4, 0x07 }, { 0x710, 0x17 }, { 0x714, 0x00 }, { 0x700, 0x20 }, 
++	{ 0x6F8, 0x80 }, { 0x6FC, 0x01 }, { 0x770, 0x3F }, { 0x774, 0xFF }, { 0x778, 0xFF }, 
++	{ 0x77C, 0x7F }, { 0x780, 0x2C }, { 0x784, 0x6D }, { 0x788, 0x6D }, { 0x78C, 0xED }, 
++	{ 0x790, 0x3B }, { 0x794, 0x3C }, { 0x798, 0xE0 }, { 0x79C, 0xC8 }, { 0x7A0, 0xC8 }, 
++	{ 0x7A4, 0x3B }, { 0x7A8, 0xB1 }, { 0x7BC, 0x0C }, { 0x6DC, 0x0F }, { 0xD58, 0x6D }, 
++	{ 0xC30, 0x10 }, { 0xC38, 0x02 }, { 0xDD8, 0x43 }, { 0xD24, 0x1F }, { 0xD50, 0xFF }, 
++	{ 0xC60, 0x0A }, 
++};
++
++STATIC CONST UINT32  KebabPhySecondLane[45][2] = {
++	{ 0x8D8, 0x06 }, { 0x8DC, 0x03 }, { 0x8E0, 0x01 }, { 0x8E4, 0x00 }, { 0x884, 0xE5 }, 
++	{ 0x8B8, 0x0C }, { 0xB20, 0x24 }, { 0xB1C, 0x0F }, { 0xB24, 0x1E }, { 0xB28, 0x18 }, 
++	{ 0xA30, 0x0A }, { 0xA34, 0x5A }, { 0xA44, 0xF1 }, { 0xA3C, 0x80 }, { 0xA48, 0x81 }, 
++	{ 0xA08, 0x0E }, { 0xA14, 0x04 }, { 0xA80, 0x6F }, { 0xAE8, 0x04 }, { 0xAEC, 0x00 }, 
++	{ 0xAF0, 0x09 }, { 0xAF4, 0x07 }, { 0xB10, 0x17 }, { 0xB14, 0x00 }, { 0xB00, 0x20 }, 
++	{ 0xAF8, 0x80 }, { 0xAFC, 0x01 }, { 0xB70, 0x3F }, { 0xB74, 0xFF }, { 0xB78, 0xFF }, 
++	{ 0xB7C, 0x7F }, { 0xB80, 0x2C }, { 0xB84, 0x6D }, { 0xB88, 0x6D }, { 0xB8C, 0xED }, 
++	{ 0xB90, 0x3B }, { 0xB94, 0x3C }, { 0xB98, 0xE0 }, { 0xB9C, 0xC8 }, { 0xBA0, 0xC8 }, 
++	{ 0xBA4, 0x3B }, { 0xBA8, 0xB1 }, { 0xBBC, 0x0C }, { 0xADC, 0x0F }, { 0xDE0, 0x02 }, 
++};
++
++STATIC
++VOID
++KebabSmmuOpenStream (
++  IN UINT32  Sid
++  )
++{
++  UINT32  Index;
++  UINT32  Num;
++  UINT32  S2cr;
++  UINT32  Slot;
++  UINT32  Smr;
++
++  Num  = MmioRead32 (KEBAB_SMMU_BASE + KEBAB_SMMU_ID0) & 0xFFU;
++  Slot = 0xFFFFFFFFU;
++
++  /* Prefer the slot that already matches this stream id. */
++  for (Index = 0; Index < Num; Index++) {
++    Smr = MmioRead32 (KEBAB_SMMU_BASE + KEBAB_SMMU_SMR (Index));
++    if (((Smr & KEBAB_SMMU_SMR_VALID) != 0) && ((Smr & 0xFFFFU) == Sid)) {
++      Slot = Index;
++      break;
++    }
++  }
++
++  /* Otherwise take a slot that is currently invalid. */
++  if (Slot == 0xFFFFFFFFU) {
++    for (Index = 0; Index < Num; Index++) {
++      Smr = MmioRead32 (KEBAB_SMMU_BASE + KEBAB_SMMU_SMR (Index));
++      if ((Smr & KEBAB_SMMU_SMR_VALID) == 0) {
++        Slot = Index;
++        break;
++      }
++    }
++  }
++
++  if (Slot == 0xFFFFFFFFU) {
++    DEBUG ((DEBUG_ERROR, "[KUFSMMU] sid %x: no free stream slot of %u\n", Sid, Num));
++    return;
++  }
++
++  S2cr = MmioRead32 (KEBAB_SMMU_BASE + KEBAB_SMMU_S2CR (Slot));
++  Smr  = MmioRead32 (KEBAB_SMMU_BASE + KEBAB_SMMU_SMR (Slot));
++  DEBUG ((DEBUG_ERROR, "[KUFSMMU] sid %x slot %u before smr %x s2cr %x\n",
++    Sid, Slot, Smr, S2cr));
++
++  /* Bypass first, so a transient match can never reach a stale context bank. */
++  MmioWrite32 (KEBAB_SMMU_BASE + KEBAB_SMMU_S2CR (Slot), KEBAB_SMMU_S2CR_BYPASS);
++  MmioWrite32 (KEBAB_SMMU_BASE + KEBAB_SMMU_SMR (Slot), KEBAB_SMMU_SMR_VALID | Sid);
++
++  DEBUG ((DEBUG_ERROR, "[KUFSMMU] sid %x slot %u after smr %x s2cr %x\n",
++    Sid, Slot,
++    MmioRead32 (KEBAB_SMMU_BASE + KEBAB_SMMU_SMR (Slot)),
++    MmioRead32 (KEBAB_SMMU_BASE + KEBAB_SMMU_S2CR (Slot))));
++}
++
++STATIC
++VOID
++KebabSmmuSetup (
++  VOID
++  )
++{
++  UINT32  Index;
++
++  DEBUG ((DEBUG_ERROR, "[KUFSMMU] id0 %x\n",
++    MmioRead32 (KEBAB_SMMU_BASE + KEBAB_SMMU_ID0)));
++
++  /* The two stream ids Linux lists for the sm8250 UFS node. */
++  KebabSmmuOpenStream (0x0E0);
++  KebabSmmuOpenStream (0x4E0);
++
++  MmioWrite32 (KEBAB_SMMU_BASE + KEBAB_SMMU_TLBIALLNSNH, 1);
++  for (Index = 0; Index < 100; Index++) {
++    if ((MmioRead32 (KEBAB_SMMU_BASE + KEBAB_SMMU_STLBGSTATUS) & 1U) == 0) {
++      break;
++    }
++    gBS->Stall (10);
++  }
++
++  DEBUG ((DEBUG_ERROR, "[KUFSMMU] tlb gstatus %x\n",
++    MmioRead32 (KEBAB_SMMU_BASE + KEBAB_SMMU_STLBGSTATUS)));
++}
++
++STATIC
++VOID
++KebabPhyWriteTable (
++  IN UINT32        Base,
++  IN CONST UINT32  (*Table)[2],
++  IN UINT32        Count
++  )
++{
++  UINT32  Index;
++
++  for (Index = 0; Index < Count; Index++) {
++    MmioWrite32 (Base + Table[Index][0], Table[Index][1]);
++  }
++}
++
++/*
++ * The full vendor sequence from ufs_qcom_power_up_sequence() and
++ * ufs_qcom_phy_qmp_v4_{power_control,phy_calibrate,start_serdes,is_pcs_ready}().
++ * XNU cannot run it: a store to REG_UFS_CFG1 does not retire once the QSERDES PLL
++ * has been reset (noBootLog241-A), and after the SerDes start even a CFG1 load
++ * stalls (noBootLog244-A), so the controller-side PHY reset and the QUNIPRO select
++ * have to happen here, where the whole sequence retires.
++ */
++STATIC
++EFI_STATUS
++KebabUfsPhyBringUp (
++  VOID
++  )
++{
++  UINT32  Cfg1;
++  UINT32  Index;
++  UINT32  Pcs;
++  UINT32  Hcs;
++  UINT32  Value;
++
++  /* 1. CFG1 PHY soft reset pulse: assert, >=125 us, deassert, 1 ms. */
++  Cfg1 = MmioRead32 (KEBAB_UFS_HC_BASE + KEBAB_UFS_CFG1);
++  DEBUG ((DEBUG_ERROR, "[KUFSPHY] cfg1 before %x\n", Cfg1));
++  MmioWrite32 (KEBAB_UFS_HC_BASE + KEBAB_UFS_CFG1, Cfg1 | KEBAB_UFS_PHY_SOFT_RESET);
++  gBS->Stall (200);
++  MmioWrite32 (KEBAB_UFS_HC_BASE + KEBAB_UFS_CFG1, Cfg1 & ~KEBAB_UFS_PHY_SOFT_RESET);
++  gBS->Stall (1000);
++  DEBUG ((DEBUG_ERROR, "[KUFSPHY] cfg1 after %x\n",
++    MmioRead32 (KEBAB_UFS_HC_BASE + KEBAB_UFS_CFG1)));
++
++  /* 2. power control: clear the RX clock-edge select, leave analog collapse. */
++  Value = MmioRead32 (KEBAB_PHY_BASE + KEBAB_PHY_RX0_IF_MODE);
++  MmioWrite32 (KEBAB_PHY_BASE + KEBAB_PHY_RX0_IF_MODE, Value & ~(1U << 5));
++  Value = MmioRead32 (KEBAB_PHY_BASE + KEBAB_PHY_RX1_IF_MODE);
++  MmioWrite32 (KEBAB_PHY_BASE + KEBAB_PHY_RX1_IF_MODE, Value & ~(1U << 5));
++  MmioWrite32 (KEBAB_PHY_BASE + KEBAB_PHY_POWER_DOWN, 0x1);
++  gBS->Stall (1000);
++  DEBUG ((DEBUG_ERROR, "[KUFSPHY] power down ctrl %x\n",
++    MmioRead32 (KEBAB_PHY_BASE + KEBAB_PHY_POWER_DOWN)));
++
++  /* 3. calibration tables between a QSERDES COM software reset. */
++  MmioWrite32 (KEBAB_PHY_BASE + KEBAB_PHY_SW_RESET, 0x01);
++  KebabPhyWriteTable (KEBAB_PHY_BASE, KebabPhyRateA, ARRAY_SIZE (KebabPhyRateA));
++  KebabPhyWriteTable (KEBAB_PHY_BASE, KebabPhySecondLane, ARRAY_SIZE (KebabPhySecondLane));
++  MmioWrite32 (KEBAB_PHY_BASE + KEBAB_PHY_SW_RESET, 0x00);
++  DEBUG ((DEBUG_ERROR, "[KUFSPHY] tables done %u + %u\n",
++    (UINT32)ARRAY_SIZE (KebabPhyRateA), (UINT32)ARRAY_SIZE (KebabPhySecondLane)));
++
++  /* 4. SerDes start, then poll the PCS. */
++  Value = MmioRead32 (KEBAB_PHY_BASE + KEBAB_PHY_START);
++  MmioWrite32 (KEBAB_PHY_BASE + KEBAB_PHY_START, Value | 0x1);
++  DEBUG ((DEBUG_ERROR, "[KUFSPHY] serdes start %x\n",
++    MmioRead32 (KEBAB_PHY_BASE + KEBAB_PHY_START)));
++
++  Pcs = 0;
++  for (Index = 0; Index < 200; Index++) {
++    Pcs = MmioRead32 (KEBAB_PHY_BASE + KEBAB_PHY_PCS_READY);
++    if ((Pcs & 1U) != 0) {
++      break;
++    }
++    gBS->Stall (1000);
++  }
++  DEBUG ((DEBUG_ERROR, "[KUFSPHY] pcs raw %x ready %u at %u ms\n",
++    Pcs, (Pcs & 1U), Index));
++
++  /* 5. QUNIPRO select, as ufs_qcom_select_unipro_mode() does after PCS ready. */
++  Cfg1 = MmioRead32 (KEBAB_UFS_HC_BASE + KEBAB_UFS_CFG1);
++  MmioWrite32 (KEBAB_UFS_HC_BASE + KEBAB_UFS_CFG1, Cfg1 | KEBAB_UFS_QUNIPRO_SEL);
++  Hcs = MmioRead32 (KEBAB_UFS_HC_BASE + KEBAB_UFS_HCS);
++  DEBUG ((DEBUG_ERROR, "[KUFSPHY] cfg1 qunipro %x hcs %x\n",
++    MmioRead32 (KEBAB_UFS_HC_BASE + KEBAB_UFS_CFG1), Hcs));
++
++  return EFI_SUCCESS;
++}
++
++STATIC
++VOID
++KebabUfsClockRcg (
++  IN UINT32  CmdOff,
++  IN UINT32  SrcSel
++  )
++{
++  UINT32  Cmd;
++  UINT32  Cfg;
++
++  Cmd = MmioRead32 (KEBAB_RCG_CMD (CmdOff));
++  Cfg = MmioRead32 (KEBAB_RCG_CFG (CmdOff));
++  DEBUG ((DEBUG_ERROR, "[KUFSCLK] rcg %x before cmd %x cfg %x\n", CmdOff, Cmd, Cfg));
++
++  Cfg &= ~(0x7U << 8);
++  Cfg |= (SrcSel & 7U) << 8;
++  MmioWrite32 (KEBAB_RCG_CFG (CmdOff), Cfg);
++  DEBUG ((DEBUG_ERROR, "[KUFSCLK] rcg %x cfg <- %x (sel %u)\n", CmdOff, Cfg, SrcSel));
++
++  MmioWrite32 (KEBAB_RCG_CMD (CmdOff), Cmd | (1U << 1));           /* ROOT_EN */
++  MmioWrite32 (KEBAB_RCG_CMD (CmdOff), Cmd | (1U << 1) | (1U << 0)); /* UPDATE */
++  gBS->Stall (10000);
++  /* deliberately no read-back: that read is what stalls the bus */
++}
++
++EFI_STATUS
++EFIAPI
++KebabUfsClockDxeEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  STATIC CONST UINT32  Branches[] = {
++    0x77010, 0x77018, 0x7701c, 0x77020, 0x7705c, 0x77064, 0x7709c, 0x770b8, 0x770cc,
++  };
++  STATIC CONST UINT32  Roots[]  = { 0x77024, 0x7706c, 0x77084, 0x770a0 };
++  STATIC CONST UINT32  SrcSel[] = { 1, 1, 1, 0 };
++  UINT32               Gdsc;
++  UINT32               Index;
++  UINT32               Value;
++
++  /* 1. power domain */
++  Gdsc = MmioRead32 (KEBAB_GCC_BASE + 0x77004);
++  DEBUG ((DEBUG_ERROR, "[KUFSCLK] gdsc before %x\n", Gdsc));
++  MmioWrite32 (KEBAB_GCC_BASE + 0x77004, Gdsc & ~1U);
++  for (Index = 0; Index < 1000; Index++) {
++    if ((MmioRead32 (KEBAB_GCC_BASE + 0x77004) & (1U << 31)) != 0) {
++      break;
++    }
++    gBS->Stall (10);
++  }
++  DEBUG ((DEBUG_ERROR, "[KUFSCLK] gdsc after %x\n", MmioRead32 (KEBAB_GCC_BASE + 0x77004)));
++
++  /* 2. branch clocks: enable, drop hardware gating */
++  for (Index = 0; Index < ARRAY_SIZE (Branches); Index++) {
++    Value = MmioRead32 (KEBAB_GCC_BASE + Branches[Index]);
++    MmioWrite32 (KEBAB_GCC_BASE + Branches[Index], (Value | 1U) & ~2U);
++    DEBUG ((DEBUG_ERROR, "[KUFSCLK] branch %x %x -> %x\n", Branches[Index], Value,
++      MmioRead32 (KEBAB_GCC_BASE + Branches[Index])));
++  }
++
++  /* 3. roots */
++  for (Index = 0; Index < ARRAY_SIZE (Roots); Index++) {
++    KebabUfsClockRcg (Roots[Index], SrcSel[Index]);
++  }
++
++  DEBUG ((DEBUG_ERROR, "[KUFSCLK] done, no read-back after UPDATE\n"));
++
++  KebabSmmuSetup ();
++  KebabUfsPhyBringUp ();
++
++  return EFI_SUCCESS;
++}
+diff --git a/Silicon/Silicium/SiliciumPkg/Drivers/KebabUfsClockDxe/KebabUfsClockDxe.inf b/Silicon/Silicium/SiliciumPkg/Drivers/KebabUfsClockDxe/KebabUfsClockDxe.inf
+new file mode 100755
+index 0000000..e8935a9
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Drivers/KebabUfsClockDxe/KebabUfsClockDxe.inf
+@@ -0,0 +1,27 @@
++## @file
++#  Kebab UFS clock bring-up (firmware side).
++##
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = KebabUfsClockDxe
++  FILE_GUID                      = 4f1c9a02-6b7d-4d31-9a55-1c2f3e4d5a66
++  MODULE_TYPE                    = DXE_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = KebabUfsClockDxeEntry
++
++[Sources]
++  KebabUfsClockDxe.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  Silicon/Silicium/SiliciumPkg/SiliciumPkg.dec
++
++[LibraryClasses]
++  UefiDriverEntryPoint
++  UefiBootServicesTableLib
++  DebugLib
++  IoLib
++  BaseLib
++
++[Depex]
++  TRUE
+diff --git a/Silicon/Silicium/SiliciumPkg/Include/KebabFwLog.h b/Silicon/Silicium/SiliciumPkg/Include/KebabFwLog.h
+new file mode 100644
+index 0000000..7f9247e
+--- /dev/null
++++ b/Silicon/Silicium/SiliciumPkg/Include/KebabFwLog.h
+@@ -0,0 +1,29 @@
++/** @file
++  Kebab firmware log: a fixed physical page shared by the firmware and XNU.
++
++  The framebuffer serial port library appends every byte it renders to the
++  ring buffer, so the log the user sees on screen is also kept in memory and
++  survives into the kernel.  The range is declared EfiReservedMemoryType by the
++  "Kebab FwLog" descriptor in kebabPkg's MemoryMapLib and the header is written
++  by KebabFwLogDxe; until the magic is set the append is a no-op.
++**/
++#ifndef KEBAB_FW_LOG_H
++#define KEBAB_FW_LOG_H
++
++#include <Uefi.h>
++
++#define KEBAB_FWLOG_PA      0xF44C0000ULL
++#define KEBAB_FWLOG_PAGES   64u          /* 256 KiB */
++#define KEBAB_FWLOG_SIZE    (KEBAB_FWLOG_PAGES * 0x1000u)
++#define KEBAB_FWLOG_MAGIC   0x474C464Bu  /* 'KFLG' */
++
++#define KEBAB_FWLOG_DATA_SIZE (KEBAB_FWLOG_SIZE - 16u)
++
++typedef struct {
++  UINT32 Magic;
++  UINT32 Size;
++  UINT64 Head;                 /* total bytes ever written */
++  UINT8  Data[KEBAB_FWLOG_DATA_SIZE];
++} KEBAB_FWLOG;
++
++#endif
+diff --git a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
+index d2844e0..0a4ee2c 100644
+--- a/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
++++ b/Silicon/Silicium/SiliciumPkg/Library/FrameBufferSerialPortLib/FrameBufferSerialPortLib.c
+@@ -7,6 +7,35 @@
+ #include "FrameBuffer.h"
+ #include "Font.h"
+ 
++#include <KebabFwLog.h>
++
++#define KEBAB_FWLOG_PA_LOCAL 0xF44C0000ULL
++
++/** Append to the firmware log ring; no-op until KebabFwLogDxe sets the magic. */
++STATIC
++VOID
++KebabFwLogAppend (
++  IN CONST UINT8  *Buffer,
++  IN UINTN        Length
++  )
++{
++  volatile UINT32 *Magic = (volatile UINT32 *)(UINTN)KEBAB_FWLOG_PA_LOCAL;
++  volatile UINT64 *Head  = (volatile UINT64 *)(UINTN)(KEBAB_FWLOG_PA_LOCAL + 8);
++  volatile UINT8  *Data  = (volatile UINT8 *)(UINTN)(KEBAB_FWLOG_PA_LOCAL + 16);
++  UINT64           head;
++  UINTN            index;
++
++  if (Buffer == NULL || Length == 0 || *Magic != KEBAB_FWLOG_MAGIC) {
++    return;
++  }
++  head = *Head;
++  for (index = 0; index < Length; index++) {
++    Data[(head + index) % KEBAB_FWLOG_DATA_SIZE] = Buffer[index];
++  }
++  __atomic_store_n (Head, head + Length, __ATOMIC_RELEASE);
++}
++
++
+ inline
+ STATIC
+ UINT8*
+@@ -262,6 +291,9 @@ SerialPortWrite (
+     ArmDisableInterrupts ();
+   }
+ 
++  // KEBAB: keep a copy of everything rendered so XNU can read it back later
++  KebabFwLogAppend (Buffer, NumberOfBytes);
++
+   // Write Debug Message to Frame Buffer
+   for (UINTN i = 0; i < NumberOfBytes; i++) {
+     WriteFrameBuffer (FbBase, FbLength, *Buffer++);
+-- 
+2.53.0
+

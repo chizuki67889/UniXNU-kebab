@@ -36,6 +36,7 @@ not part of any UniXNU repository:
 | `SiliconPkg/Sec/Sec.c` | disables the APSS watchdog at `0x17C10008` so a fault leaves the panel readable |
 | `SiliconPkg/Library/FrameBufferSerialPortLib` | treats `\f` as clear-and-home so the DarwinBoot log starts at the top |
 | `SiliconPkg/SiliciumPkg.dsc.inc` | library class mappings the kebab platform needs |
+| `mu-kebab-ufs-bringup.patch` | the kebab UFS firmware work as a git patch against `Project-Silicium/Mu-Silicium`: `KebabUfsClockDxe` (PHY bring-up, SMMU stream re-open), `KebabFwLogDxe`, `KebabRpmhProbeDxe`, `KebabBootLog`, `KebabRamDisk`, the DSC/FDF wiring and the frame-buffer console fixes. Same content as `chizuki67889/uefi-kebab@3b39662`. |
 
 `Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/` is untracked in Mu-Silicium and
 lives in the [KebabRamDisk](https://github.com/stevedang67889/KebabRamDisk)
