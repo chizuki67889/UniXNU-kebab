@@ -2827,3 +2827,54 @@ What is left for the data path, in order of cost:
    (`UTP_TASK_REQ_LIST`-side clock gating), which the vendor enables after link startup;
 3. only then the XPU/NoC/BCM layer, which still has no register map in the material at
    hand.
+
+### 2026-12-13 late — what upstream does, and the one gap that is left
+
+Comparing with mainline (`drivers/ufs/host/ufs-qcom.c`, `arch/arm64/boot/dts/qcom/sm8250.dtsi`)
+turned up three things this port never does.  Two are now measured, one is left.
+
+1. **Interconnect (NoC/BCM) bandwidth vote — the remaining gap.**
+   `ufs_qcom_icc_init()` acquires the two paths the sm8250 DT names
+
+       interconnects = <&aggre1_noc MASTER_UFS_MEM 0 &mc_virt SLAVE_EBI_CH0 0>,
+                       <&gem_noc MASTER_AMPSS_M0 0 &config_noc SLAVE_UFS_MEM_CFG 0>;
+       interconnect-names = "ufs-ddr", "cpu-ufs";
+
+   and calls `icc_set_bw()` with the **maximum** bandwidth *before* the controller and the
+   device are initialised (the driver comments that a minimal vote would do for
+   initialisation, but a max vote makes it faster).  The vote is re-programmed per gear.
+   This port has no RPMh/ICC capability at all, so the UFS master's DDR path is never
+   voted.  The firmware log even carries `failed to get DDR Speeds! Status = Aborted`,
+   i.e. the firmware cannot query DDR speeds either.
+
+2. **SMMU streams — measured, not the gate, but real.**
+   Upstream lists `iommus = <&apps_smmu 0x0e0 0>, <&apps_smmu 0x4e0 0>` for the UFS node.
+   Mu-Silicium's `KonaPkg/.../PlatformSec.c` instead calls
+
+       ArmSmmuDetach (MdpStreams = {0x820,0x821,0x822,0xC20,0xC21,0xC22}, ...);
+
+   and `ArmSmmuDetachAll()` sets `S2CR = FAULT` and clears `SMR.VALID` for every other
+   valid stream, so the UFS SIDs end up detached.  `KebabUfsClockDxe` now re-opens both as
+   **bypass** (`SMR = VALID | sid`, `S2CR = TYPE_BYPASS`), which the firmware log confirms:
+
+       [KUFSMMU] sid e0 slot 2 after smr 800000e0 s2cr 10000
+
+   The doorbell still wedges at `MARK_231_PRE` with that in place, so the SMMU detach is
+   not what stalls the descriptor fetch — but it had to be fixed anyway for XNU to DMA at
+   all, and it explains why nothing ever faulted (`sgfsr` stayed 0: a detached stream just
+   never completes).
+
+3. **UniPro/DME tuning — cannot be done here.**
+   Upstream clears `PA_LOCAL_TX_LCC_ENABLE` before link startup and programs
+   `DME_VS_CORE_CLK_CTRL` / `PA_VS_CORE_CLK_40NS_CYCLES` per gear.  248-A/249-A show that
+   UIC commands issued from the firmware DXE leave the engine unusable for the kernel, and
+   250-A shows `DME_GET`/`DME_SET` from the kernel panic outright; only
+   `DME_LINKSTARTUP` (0x16) completes.  This layer is therefore closed until the UIC
+   command path itself is understood.
+
+So the single remaining difference between this port and a working upstream stack is the
+`icc_set_bw("ufs-ddr", ...)` vote.  Doing it needs the RPMh BCM interface, which this
+project has already located but not called: `KebabRpmhProbeDxe` prints
+`status 0 / iface 0xb2f9b0d8` and the vtable RVAs `0xd5a4 0xd5bc 0xd5f8 0xd634 0xd678
+0xd6bc 0xd700`, and the vendor kernel's `icc-rpmh`/`bcm-voter` data holds the BCM node ids
+for `MASTER_UFS_MEM -> SLAVE_EBI_CH0`.  That is the next piece of work.
