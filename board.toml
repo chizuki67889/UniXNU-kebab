@@ -89,6 +89,9 @@ include_dirs = ["soc:dts"]
 
 # Firmware built from our Mu-Silicium tree.
 [firmware]
+# {uefi} is the firmware checkout: chizuki67889/uefi-kebab, a Mu-Silicium fork that
+# carries the kebab platform package and KebabUfsClockDxe (UFS PHY bring-up, SMMU
+# stream re-open).  Pass it with --uefi or set [build] uefi in unixnu.local.toml.
 config = "kebab"
 dsc = "Platforms/OnePlus/kebabPkg/kebab.dsc"
 fd = "Build/kebabPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"

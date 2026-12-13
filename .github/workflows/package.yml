@@ -39,8 +39,8 @@ jobs:
           submodules: recursive
       - uses: actions/checkout@v4
         with:
-          repository: Project-Silicium/Mu-Silicium
-          ref: 8471e47
+          repository: chizuki67889/uefi-kebab
+          ref: 6b6d766a0d00
           path: uefi-kebab
           submodules: recursive
       - name: tools
