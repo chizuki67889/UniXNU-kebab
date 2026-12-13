@@ -2693,3 +2693,100 @@ complete at that moment.
 
 Images: `noBootLog217` is the diagnostic build (no doorbell, reaches the mount
 loop).  Safe: `noBootLog204`.
+
+### 2026-12-12 — build 218, first TEST UNIT READY
+
+The last visible line in `IMG_20261212_093222.jpg` is `MARK_PI plain IE store retired`.
+The IE write, its barriers and the IE readback returned. The photo shows no
+`MARK_B`. In 218 that line evaluates DBR and IS reads before printing, and
+`ufs_wr` includes a barrier after the write. The photo alone cannot separate
+the doorbell write, its barrier, the two reads, or a concurrent DMA failure.
+
+Code review found that the old SMMU probe indexed the stream match registers by
+SID and the optional write changed the low bits of S2CR. Those observations do
+not establish a stream match or a bypass. Also, for this zero-length TUR the
+driver clears DW7 and only sets it inside the data-transfer branch, so DW7 is
+already zero.
+
+Build 219 keeps the firmware's stream configuration, reads only global SMMU
+status, and adds panel markers around the first doorbell and readbacks. The
+expected order is `MARK_PI`, `MARK_PRE`, `MARK_WR`, `MARK_DBR`, `MARK_B`,
+then `MARK_C`. The WR line follows the existing write and its trailing barrier.
+
+The phone's live DTB reserves [0x91b00000, 0x94000000) for
+`pil_adsp_region@91b00000` with `no-map`. The old 64 KiB UFS window at
+0x93000000 lies entirely inside that range. Build 219 removes that driver
+path and uses kernel-allocated, physically contiguous RAM. The firmware map
+still reserves the old address. The UFS driver does not use that reservation.
+
+The 8 KiB bounce buffer needs one PRDT entry for a data transfer. The old
+capacity calculation truncated to zero. Rounding up includes the entry in the
+UCD clear and cache synchronization. TUR has zero transfer length and does
+not use a PRDT entry. Several things changed between 218 and 219, so a changed
+boot result alone cannot establish which change caused it.
+
+Build 219 was packed with the live DTB (9,994,240 bytes) and flashed to boot_a on 2fec8ba6. Fastboot reported OKAY for writing and rebooting. Panel output and UFS command completion are pending.
+
+### 2026-12-13 — the PHY locks and the link comes up (from firmware)
+
+Four kernel-only attempts settled what XNU can and cannot do to this UFS PHY, and the
+answer moved the PHY bring-up into firmware.
+
+Vendor reference for this exact SoC: OnePlus OSS
+`android_kernel_oneplus_sm8250` / `SM8250_R_11.0`, files
+`drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4.{c,h}` and `drivers/scsi/ufs/ufs-qcom.{c,h}`.
+Two facts came out of comparing them with `kebab_ufs.c`:
+
+* every PHY register offset and **both calibration tables match the vendor entry for
+  entry** (76 + 45 writes, checked by resolving the symbolic offsets), so the tables
+  were never the problem;
+* `ufs_qcom_power_up_sequence()` runs inside
+  `ufs_qcom_hce_enable_notify(PRE_CHANGE)`, i.e. with the host controller already
+  stopped (`HCE=0`), and the three lane symbol clocks are only enabled afterwards
+  (`ufs_qcom_enable_lane_clks`, because their source is the PHY PLL).
+
+What each image then showed:
+
+| image | change | result |
+|---|---|---|
+| 241-A | CFG1.PHY_SOFT_RESET as a vendor-style pulse (assert, 200 us, deassert) | prints `cfg1 before 0x…` and then nothing: **a store to REG_UFS_CFG1 never retires from XNU** once the QSERDES PLL is reset |
+| 242-A | never assert CFG1; PHY window only; stop when the PCS is not ready | `cfg1 entry 0x81c0052c bit1 0` — the PHY reset is **already released** at boot; tables and SerDes start complete; the first read of `phy+0x0d80` stalls |
+| 243-A | `HCE=0` before the PHY sequence, symbol clocks deferred, HCS probe after SerDes | `hce stop 0x1 -> 0x0` works, `hcs after serdes 0x0`, `0x0d80` still stalls |
+| 244-A | same kernel, `kebab238a=1` (skip the PCS check) | stalls right after `host reset`: after the SerDes start **even a CFG1 load** stalls |
+| **245-A** | **whole PHY bring-up in `KebabUfsClockDxe`** (CFG1 pulse, 76+45 tables, SerDes start, PCS poll, QUNIPRO), XNU runs the adopt path | **link up** |
+
+245-A, from the console:
+
+    KEBAB UFS: takeover HCE 0x1 HCS 0x01cf IS 0x400 RSR 0x1 TRSR 0x0 DBR 0x0 TDBR 0x0
+    KEBAB UFS: start lists
+    KEBAB UFS: HCS 0x000001cf dp 1 utrlrdy 1 utmrrdy 1 uicrdy 1 err 0x0 pwr 1
+    KEBAB UFS: MARK_234A linkstartup done i=1 IS 0x0 (was 0x0)
+    KEBAB UFS: MARK_231_PRE ringing slot 0      -> 900E (33 s into the boot)
+
+So the host is ready with **no error field**, UIC link startup returns with no UIC error,
+and the first doorbell still wedges the interconnect — the same data-path wall as
+`noBootLog231-S`/`232-B`/`233-A`, but this time with a live link. 246-A repeated it with
+the DMA moved into the firmware-reserved 0x94000000 window and crashed identically, so
+the DMA address is not the variable.
+
+Durable rules this leaves behind:
+
+* **XNU must not write `REG_UFS_CFG1`** (0x0dc): the store does not retire after the PLL
+  reset, and after the SerDes start even a load stalls. PHY soft reset and the QUNIPRO
+  select have to happen in firmware.
+* **`phy+0x0d80` (PCS_READY) cannot be used as a lock indicator from XNU**: the read
+  stalls the bus. Use the controller state (HCS ready bits, UIC link startup status)
+  instead.
+* the firmware path works: `SiliciumPkg/Drivers/KebabUfsClockDxe/KebabUfsClockDxe.c` now
+  carries `KebabUfsPhyBringUp()` with the tables inlined and logs `[KUFSPHY]` lines. It
+  runs the PHY sequence on **every** boot, so older kernel images now boot against an
+  already-initialised PHY.
+
+Safe image with the link up and no doorbell: `noBootLog247-S` (firmware PHY, adopt path,
+`kebab234a=1`, no `kebab231s`).  It reaches the mount loop with `HCS err=0`.
+
+Next candidates for the data path, in order: program the vendor's UniPro core clock
+attributes (`DME_VS_CORE_CLK_CTRL`, `PA_VS_CORE_CLK_40NS_CYCLES`) and
+`PA_LOCAL_TX_LCC_ENABLE = 0` before link startup (all of them DME writes, so they can go
+into the same firmware driver), and only then go back to the XPU/NoC/BCM layer, which
+still has no register map.

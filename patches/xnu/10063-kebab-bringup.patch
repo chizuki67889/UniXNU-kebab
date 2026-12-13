@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..2c88a2b
+index 0000000..e8cbbe6
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,1882 @@
+@@ -0,0 +1,2421 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -103,6 +103,38 @@ index 0000000..2c88a2b
 +/* osfmk/arm/machine_routines.h, not exported to the BSD layer */
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +
++/*
++ * Task 230-D: this build has no submission code at all (see KEBAB_226D_ONLY),
++ * and r1's DW7 expectation is kept only for comparison.  A zero-length TUR
++ * builds DW7 = 0 because the PRDT field is written only for data commands.
++ */
++/* Task 231-S: submission build - the doorbell is compiled in, selected at run time
++ * by kebab231s=1 and only after every 230-D check passed. */
++
++typedef struct {
++	int req, act;
++	uint32_t dw0, dw7, rsr, trsr, hcs, is, dbr, tdbr;
++	uint64_t dma_pa, ucd_pa, utrl_rb, utmrl_rb;
++} kebab230_snapshot;
++
++static int
++kebab230_check12(const kebab230_snapshot *s, uint32_t expected7)
++{
++	if (!(s->req == 2 && s->act == 2)) return 1;
++	if (s->dw0 != 0x10000000u) return 2;
++	if (s->dw7 != expected7) return 3;
++	if ((s->dma_pa & 0x3fffull) != 0) return 4;
++	if (s->utrl_rb != s->dma_pa) return 5;
++	if (s->ucd_pa != s->dma_pa + 0x1000u) return 6;
++	if (s->utmrl_rb != s->dma_pa + 0x3000u) return 7;
++	if ((s->rsr & 1u) != 1u) return 8;
++	if ((s->trsr & 1u) != 0u) return 9;
++	if (s->dbr != 0) return 10;
++	if (s->tdbr != 0) return 11;
++	if (!(s->hcs & (1u << 1))) return 12;
++	return 0;
++}
++
 +#define REG_CAP         0x00
 +#define REG_VER         0x08
 +#define REG_IS          0x20
@@ -120,6 +152,11 @@ index 0000000..2c88a2b
 +#define REG_UTMRLBAU    0x74
 +#define REG_UTMRLDBR    0x78
 +#define REG_UTMRLRSR    0x80
++#define REG_UIC_CMD     0x90
++#define REG_UIC_ARG1    0x94
++#define REG_UIC_ARG2    0x98
++#define REG_UIC_ARG3    0x9c
++#define IS_UCCS         (1u << 10)
 +
 +#define CAP_64AS        (1u << 24)
 +#define HCS_DP          (1u << 0)
@@ -133,7 +170,7 @@ index 0000000..2c88a2b
 +#define UFS_BLOCK       4096u
 +#define BOUNCE_SIZE     (8u << 10)    /* KEBAB: kept small enough for the low command block */
 +#define PRDT_CHUNK      (256u << 10)            /* PRDT byte count field: 18 bits */
-+#define PRDT_MAX        (BOUNCE_SIZE / PRDT_CHUNK)
++#define PRDT_MAX        ((BOUNCE_SIZE + PRDT_CHUNK - 1u) / PRDT_CHUNK)
 +#define CMD_TIMEOUT_NS  (5ull * NSEC_PER_SEC)
 +
 +struct utrd {
@@ -161,7 +198,7 @@ index 0000000..2c88a2b
 +_Static_assert(sizeof(struct utrd) == 32, "UTRD layout");
 +_Static_assert(__builtin_offsetof(struct ucd, resp) == 512, "response offset");
 +_Static_assert(__builtin_offsetof(struct ucd, prdt) == 1024, "PRDT offset");
-+_Static_assert(DMA_UCD + sizeof(struct ucd) <= DMA_BOUNCE, "DMA layout");
++_Static_assert(DMA_UCD + sizeof(struct ucd) <= DMA_UTMRL, "DMA layout");
 +
 +static struct {
 +	vm_offset_t regs;
@@ -171,7 +208,6 @@ index 0000000..2c88a2b
 +	vm_offset_t low;			/* low-memory UTRD/UCD block (8 KiB) */
 +	uint64_t low_pa;
 +	uint64_t utrl_pa;
-+	int firmware_dma;		/* window reserved by firmware, not in pmap */
 +	uint8_t lun;
 +	uint64_t device_blocks;
 +	uint64_t first_block, nblocks;          /* partition, in 4 KiB device blocks */
@@ -184,6 +220,24 @@ index 0000000..2c88a2b
 +	bool init_attempted;
 +	int init_error;
 +} su;
++
++/* Task 222: recorded at allocation time for the dump page. */
++static uint64_t kebab_222_raw_pa, kebab_222_slide;
++static int kebab_224_mode;
++static boolean_t kebab_224_have;
++static int kebab_225_mode;
++static boolean_t kebab_225_have;
++static int kebab_225_actual;
++static int kebab_226d;
++static int kebab_231s;
++static int kebab_232a;
++static int kebab_232b;
++static int kebab_233a;
++static int kebab_234a;
++static int kebab_237a;
++static int kebab_238a;      /* 238-A: skip the serdes ready read */      /* 237-A: skip the post-calibration CFG1 clear */      /* 234-A: issue UIC DME_LINKSTARTUP before ringing */
++static int firmware_win;   /* DMA window reserved by firmware (device mapping) */      /* 233-A: use the firmware-reserved low DMA window */      /* 232-B: valid UTRD, invalid UPIU type */      /* 232-A: stop the UTRL list before ringing */      /* 231-S: ring exactly one TUR after all checks pass */                 /* 1 = snapshot only, never ring */
++static uint64_t kebab_226_utrl_rb, kebab_226_utmrl_rb;   /* 1 = REF, 2 = T1 (set by the branch that runs) */
 +
 +static void kebab_ufs_mark(int band, uint32_t color);
 +
@@ -218,16 +272,12 @@ index 0000000..2c88a2b
 +{
 +	uint64_t ctr;
 +
-+	/*
-+	 * KEBAB: the firmware-reserved window is mapped as device memory by
-+	 * ml_io_map; cache maintenance instructions on that mapping fault, which is
-+	 * exactly the data abort seen right after "skipping the pmap walk".  The
-+	 * mapping is uncached, so no maintenance is needed at all.
-+	 */
-+	if (su.firmware_dma) {
++	if (firmware_win) {
++		/* device mapping: cache maintenance would fault */
 +		__asm__ volatile("dsb sy" ::: "memory");
 +		return;
 +	}
++
 +	__asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
 +	vm_size_t line = (vm_size_t)4 << ((ctr >> 16) & 0xf);
 +	vm_offset_t start = su.dma + off;
@@ -304,12 +354,96 @@ index 0000000..2c88a2b
 +	return ufs_scsi(cdb, sizeof(cdb), 0, false);
 +}
 +
-+static void kebab_dma_zero(uint32_t off, uint32_t len);
-+
 +/*
 + * One SCSI command in slot 0, data (if any) to/from the bounce buffer.
 + * Read direction only. Returns 0 or an errno.
 + */
++/*
++ * ------------------------------------------------------------------ *
++ * Task 222: descriptor dump, no submission.
++ *
++ * The descriptor is built exactly as the normal path builds it (same structs,
++ * same dma_sync, same barrier), and then the bytes are read back out of the DMA
++ * allocation itself.  Nothing is rung: the doorbell, the polling loop and the
++ * retry path are all unreachable from here.
++ *
++ * The panel holds 18 lines at 3x, so the output is emitted as three pages with
++ * a pause between them; kebab_log_dump_top() repaints from the same ring printf
++ * feeds.
++ * ------------------------------------------------------------------ */
++extern void kebab_log_dump_top(void);
++
++static void
++kebab_222_row(const char *tag, uint32_t off, const uint8_t *p)
++{
++	printf("%s+%04x: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
++	    tag, off,
++	    p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7],
++	    p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]);
++}
++
++static uint64_t
++kebab_222_xlat(vm_offset_t va)
++{
++	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
++	return pn ? (ptoa_64(pn) + (va & 0xfff)) : 0;
++}
++
++static void
++kebab_222_pad(int printed, int total)
++{
++	for (int i = printed; i < total; i++) {
++		printf(".\n");
++	}
++}
++
++static void
++kebab_222_pump(void)
++{
++	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	const uint8_t *u8 = (const uint8_t *)su.dma;
++	uint64_t utrl_pa = su.dma_pa + DMA_UTRL;
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
++	uint64_t utmrl_pa = su.dma_pa + DMA_UTMRL;
++	uint64_t bounce_pa = su.dma_pa + DMA_BOUNCE;
++	uint64_t ucd_dec = ((uint64_t)utrd->ucdbau << 32) | (uint64_t)utrd->ucdba;
++	uint32_t edtl = ((uint32_t)ucd->cmd[12] << 24) | ((uint32_t)ucd->cmd[13] << 16) |
++	    ((uint32_t)ucd->cmd[14] << 8) | (uint32_t)ucd->cmd[15];
++
++	/*
++	 * Task 222-B: one page, eighteen lines, so a single photograph carries the
++	 * whole pre-submission sample.  Addresses, PA checks, the full 32-byte UTRD,
++	 * the first 64 bytes of the Command UPIU and the decoded fields.
++	 */
++	printf("MARK_222_ONE\n");
++	printf("RAW 0x%016llx\n", (unsigned long long)kebab_222_raw_pa);
++	printf("DMA 0x%016llx SZ 0x%08x\n", (unsigned long long)su.dma_pa, (unsigned int)DMA_SIZE);
++	printf("UTRL 0x%016llx\n", (unsigned long long)utrl_pa);
++	printf("UCD  0x%016llx\n", (unsigned long long)ucd_pa);
++	printf("UTMRL 0x%016llx\n", (unsigned long long)utmrl_pa);
++	printf("BNC  0x%016llx\n", (unsigned long long)bounce_pa);
++	printf("PAC %u%u%u%u\n",
++	    kebab_222_xlat(su.dma + DMA_UTRL) == utrl_pa,
++	    kebab_222_xlat(su.dma + DMA_UCD) == ucd_pa,
++	    kebab_222_xlat(su.dma + DMA_UCD + 0x200) == ucd_pa + 0x200,
++	    kebab_222_xlat(su.dma + DMA_UCD + 0x400) == ucd_pa + 0x400);
++	kebab_222_row("UTRD", 0x00, u8 + DMA_UTRL);
++	kebab_222_row("UTRD", 0x10, u8 + DMA_UTRL + 0x10);
++	kebab_222_row("UPIU", 0x00, u8 + DMA_UCD);
++	kebab_222_row("UPIU", 0x10, u8 + DMA_UCD + 0x10);
++	kebab_222_row("UPIU", 0x20, u8 + DMA_UCD + 0x20);
++	kebab_222_row("UPIU", 0x30, u8 + DMA_UCD + 0x30);
++	printf("DW0 0x%08x DW6 0x%08x DW7 0x%08x\n", utrd->dw0, utrd->resp, utrd->prdt);
++	printf("UCDD 0x%016llx M%u\n", (unsigned long long)ucd_dec, ucd_dec == ucd_pa);
++	printf("UPIU t%u f%u l%u g%u E%u\n",
++	    ucd->cmd[0], ucd->cmd[1], ucd->cmd[2], ucd->cmd[3], edtl);
++	printf("MARK_222_ONE_DONE\n");
++	kebab_log_dump_top();
++	delay(15000000);
++}
++
++
 +static int
 +ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 +{
@@ -330,8 +464,8 @@ index 0000000..2c88a2b
 +		ufs_fail();
 +		return EIO;
 +	}
-+	kebab_dma_zero(DMA_UTRL, sizeof(*utrd));
-+	kebab_dma_zero(DMA_UCD, sizeof(*ucd));
++	bzero(utrd, sizeof(*utrd));
++	bzero(ucd, sizeof(*ucd));
 +
 +	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
 +	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;   /* W: out, R: in */
@@ -365,6 +499,49 @@ index 0000000..2c88a2b
 +		utrd->prdt = (1024u / 4) << 16 | n;
 +	}
 +
++	/*
++	 * Task 224-r2: the mode is parsed once in kebab_ufs_init() and shared here, so
++	 * the caller branch and the descriptor cannot disagree.  No submission is
++	 * possible without a valid mode.
++	 */
++	int mode = kebab_224_mode;
++	if (kebab_225_have) {
++		if (kebab_225_mode != 1 && kebab_225_mode != 2) {
++			printf("KEBAB UFS: MARK_225_BADMODE %d, no submission\n", kebab_225_mode);
++			ufs_fail();
++			return EIO;
++		}
++		utrd->dw0 &= ~0x01000000u;
++		if (utrd->dw0 != 0x10000000u) {
++			printf("KEBAB UFS: MARK_225_DW0_UNEXPECTED 0x%08x\n", utrd->dw0);
++			ufs_fail();
++			return EIO;
++		}
++		printf("KEBAB UFS: MARK_225_MODE %d DW0 0x%08x\n", kebab_225_mode, utrd->dw0);
++		mode = 0;               /* keep the 224 branches below out of the way */
++		kebab_224_have = TRUE;  /* reuse the path that does not call the dump */
++	} else if (!kebab_224_have) {
++		printf("KEBAB UFS: MARK_224_DEFAULT no kebab224mode, dump only\n");
++		kebab_222_pump();
++		ufs_fail();
++		return EIO;
++	} else if (!kebab_225_have && mode != 1 && mode != 2) {
++		printf("KEBAB UFS: MARK_224_BADMODE %d, no submission\n", mode);
++		ufs_fail();
++		return EIO;
++	}
++	utrd->dw0 &= ~0x01000000u;
++	if (mode == 2) {
++		utrd->dw0 |= 0x01000000u;
++	}
++	uint32_t dw0_final = utrd->dw0;
++	printf("KEBAB UFS: MARK_224_MODE %d DW0 0x%08x\n", mode, dw0_final);
++	if (((dw0_final & 0x01000000u) != 0) != (mode == 2)) {
++		printf("KEBAB UFS: MARK_224_MODE_MISMATCH\n");
++		ufs_fail();
++		return EIO;
++	}
++
 +	if (su.utrl == NULL) {
 +		dma_sync(DMA_UTRL, sizeof(*utrd), true);
 +	}
@@ -377,11 +554,18 @@ index 0000000..2c88a2b
 +	printf("KEBAB UFS: MARK_A ring tag %u cdb %02x len %u\n", su.lun, cdb[0], len);
 +	{
 +		/*
-+		 * KEBAB: no-ring mode for diagnosis.  MARK_A prints, then the doorbell store
-+		 * (MARK_B) or the controller's fetch (MARK_C) is what has been wedging the
-+		 * bus, so a run that stops here tells us the descriptor and HCS state
-+		 * without taking the SoC down.
++		 * KEBAB: probe whether ordinary stores into this block still retire at this
++		 * moment.  If MARK_PI never prints, the bus is already gone before the
++		 * doorbell; if it prints, the doorbell store itself (or the controller
++		 * fetch it triggers) is what stalls.
 +		 */
++		uint32_t ie_before = ufs_rd(REG_IE);
++		ufs_wr(REG_IE, ie_before);
++		__asm__ volatile("dsb sy" ::: "memory");
++		printf("KEBAB UFS: MARK_PI plain IE store retired, IE 0x%x\n", ufs_rd(REG_IE));
++	}
++	{
++		/* Leave slot 0 idle when inspecting the prepared descriptor. */
 +		int noring = 0;
 +		if (PE_parse_boot_argn("kebabnoring", &noring, sizeof(noring)) && noring != 0) {
 +			printf("KEBAB UFS: MARK_skip noring=1, descriptor built, not ringing\n");
@@ -389,8 +573,195 @@ index 0000000..2c88a2b
 +			return EIO;
 +		}
 +	}
++	/*
++	 * Task 221: normal TUR submission, restored verbatim from the 219 flow (the
++	 * 220 zero-write diagnostic block is removed).  The eight UTRD dwords are
++	 * printed first so the descriptor can be checked against the low window.
++	 */
++	if (kebab_225_have) {
++		/*
++		 * Task 225: the branch that actually ran must match the requested mode.  A
++		 * print alone is not a guard, so a mismatch stops the submission here.
++		 */
++		if (kebab_225_actual != kebab_225_mode) {
++			printf("KEBAB UFS: MARK_225_ACT_MISMATCH req=%d act=%d, no submission\n",
++			    kebab_225_mode, kebab_225_actual);
++			ufs_fail();
++			return EIO;
++		}
++		/*
++		 * Task 225: one-screen summary of the state that decided this submission.
++		 * Values are read, not written; "actual" is the branch that really ran.
++		 */
++		printf("KEBAB UFS: 225 req=%d act=%d DW0 0x%08x DW7 0x%08x\n",
++		    kebab_225_mode, kebab_225_actual, utrd->dw0, utrd->prdt);
++		printf("KEBAB UFS: 225 DMA 0x%016llx UCD 0x%016llx\n",
++		    (unsigned long long)su.dma_pa, (unsigned long long)ucd_pa);
++		printf("KEBAB UFS: 225 UTRL 0x%08x UTMRL 0x%08x\n",
++		    ufs_rd(REG_UTRLBA), ufs_rd(REG_UTMRLBA));
++		printf("KEBAB UFS: 225 RSR 0x%x TRSR 0x%x HCS 0x%08x\n",
++		    ufs_rd(REG_UTRLRSR), ufs_rd(REG_UTMRLRSR), ufs_rd(REG_HCS));
++		printf("KEBAB UFS: 225 DBR 0x%x TDBR 0x%x IS 0x%x\n",
++		    ufs_rd(REG_UTRLDBR), ufs_rd(REG_UTMRLDBR), ufs_rd(REG_IS));
++	}
++	if (kebab_226d) {
++		/*
++		 * Task 230-D: one sample, judged twice.  legacy keeps r1's DW7 expectation
++		 * (0x01000000); tur uses what a zero-length TUR actually builds (0).  No
++		 * MMIO writes and no descriptor changes happen here.
++		 */
++		kebab230_snapshot snap;
++		snap.req = kebab_225_mode;
++		snap.act = kebab_225_actual;
++		snap.dw0 = utrd->dw0;
++		snap.dw7 = utrd->prdt;
++		snap.dma_pa = su.dma_pa;
++		snap.ucd_pa = ucd_pa;
++		snap.utrl_rb = kebab_226_utrl_rb;
++		snap.utmrl_rb = kebab_226_utmrl_rb;
++		snap.rsr = ufs_rd(REG_UTRLRSR);
++		snap.trsr = ufs_rd(REG_UTMRLRSR);
++		snap.hcs = ufs_rd(REG_HCS);
++		snap.is = ufs_rd(REG_IS);
++		snap.dbr = ufs_rd(REG_UTRLDBR);
++		snap.tdbr = ufs_rd(REG_UTMRLDBR);
++
++		int legacy_fail = kebab230_check12(&snap, 0x01000000u);
++		int tur_fail = kebab230_check12(&snap, 0u);
++		uint32_t fatal = snap.is & 0x00070800u;
++		const char *tag = (snap.dw7 == 0u) ? "ZERO" :
++		    (((snap.dw7 & 0xffu) == 0u) ? "OFFSET_ONLY" : "OTHER");
++		static const char hexd[] = "0123456789abcdef";
++		char hex[9];
++		for (int i = 0; i < 8; i++) {
++			hex[7 - i] = hexd[(snap.dw7 >> (i * 4)) & 0xf];
++		}
++		hex[8] = 0;
++
++		printf("KEBAB UFS: 230-D PRE\n");
++		printf("req=%d act=%d\n", snap.req, snap.act);
++		printf("legacy=%d tur=%d fatal=0x%x\n", legacy_fail, tur_fail, fatal);
++		printf("DW7 0x%08x %s\n", snap.dw7, hex);
++		printf("tag=%s DW0 0x%08x\n", tag, snap.dw0);
++		printf("DMA 0x%016llx\n", (unsigned long long)snap.dma_pa);
++		printf("UCD 0x%016llx\n", (unsigned long long)snap.ucd_pa);
++		printf("UTRL 0x%016llx UTMRL 0x%016llx\n",
++		    (unsigned long long)snap.utrl_rb, (unsigned long long)snap.utmrl_rb);
++		printf("RSR 0x%x TRSR 0x%x\n", snap.rsr, snap.trsr);
++		printf("HCS 0x%08x IS 0x%08x\n", snap.hcs, snap.is);
++		printf("DBR 0x%x TDBR 0x%x\n", snap.dbr, snap.tdbr);
++		if (fatal != 0) {
++			printf("KEBAB UFS: MARK_230_FATAL 0x%x\n", fatal);
++		} else if (tur_fail == 0 && snap.dw7 == 0u && legacy_fail == 3) {
++			printf("KEBAB UFS: MARK_230_TUR_LAYOUT_OK_NO_RING\n");
++		} else if (tur_fail != 0) {
++			printf("KEBAB UFS: MARK_230_TUR_FAIL %d\n", tur_fail);
++		} else {
++			printf("KEBAB UFS: MARK_230_INCONSISTENT l=%d t=%d\n",
++			    legacy_fail, tur_fail);
++		}
++		kebab_log_dump_top();
++
++		if (kebab_231s && tur_fail == 0 && fatal == 0) {
++			/*
++			 * Task 231-S: the single controlled variable.  Everything up to here is
++			 * identical to 230-D; only this one doorbell write is added.
++			 */
++			if (kebab_234a) {
++				/*
++				 * Task 234-A: ask the host to (re)start the UFS link before any command is
++				 * submitted.  If the controller's data path was left half-initialised by
++				 * the bootloader, this is the step that closes it.
++				 */
++				uint32_t is_before = ufs_rd(REG_IS);
++				ufs_wr(REG_UIC_ARG1, 0);
++				ufs_wr(REG_UIC_ARG2, 0);
++				ufs_wr(REG_UIC_ARG3, 0);
++				ufs_wr(REG_IS, IS_UCCS);            /* clear the completion bit */
++				ufs_wr(REG_UIC_CMD, 0x16);          /* DME_LINKSTARTUP */
++				int done = 0;
++				uint32_t is_now = 0;
++				for (int i = 0; i < 2000; i++) {
++					is_now = ufs_rd(REG_IS);
++					if (is_now & IS_UCCS) { done = 1; break; }
++					delay(100);
++				}
++				printf("KEBAB UFS: MARK_234A linkstartup done %d IS 0x%x (was 0x%x)\n",
++				    done, is_now, is_before);
++				ufs_wr(REG_IS, ufs_rd(REG_IS));
++				if (!done) {
++					printf("KEBAB UFS: MARK_234A_TIMEOUT\n");
++				}
++			}
++			if (kebab_232b) {
++				/*
++				 * Task 232-B: the descriptor stays valid (CT=1, UCD pointer unchanged) but
++				 * the Command UPIU type is cleared, so a processing controller must reject
++				 * the command instead of starting a data phase.  If the machine survives,
++				 * the fetch path works and the fault is content specific.
++				 */
++				ucd->cmd[0] = 0x00;
++				dma_sync(DMA_UCD, sizeof(*ucd), true);
++				__asm__ volatile("dsb sy" ::: "memory");
++				printf("KEBAB UFS: MARK_232B upiu type 0x%02x\n", ucd->cmd[0]);
++			}
++			if (kebab_232a) {
++				/*
++				 * Task 232-A: the only difference from 231-S is that the transfer list
++				 * is stopped first, so a doorbell write cannot start a fetch.  If the
++				 * machine survives, the store itself is harmless and the fatal action
++				 * is the processing the ring triggers.
++				 */
++				ufs_wr(REG_UTRLRSR, 0);
++				__asm__ volatile("dsb sy" ::: "memory");
++				printf("KEBAB UFS: MARK_232A list stopped RSR 0x%x, ringing next\n",
++				    ufs_rd(REG_UTRLRSR));
++			}
++			printf("KEBAB UFS: MARK_231_PRE ringing slot 0\n");
++			ufs_wr(REG_UTRLDBR, 1);
++			printf("KEBAB UFS: MARK_231_WR written, DBR 0x%x\n", ufs_rd(REG_UTRLDBR));
++			uint64_t dl;
++			nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &dl);
++			dl += mach_absolute_time();
++			int fatal_seen = 0;
++			while ((ufs_rd(REG_UTRLDBR) & 1u) && mach_absolute_time() < dl) {
++				if (ufs_rd(REG_IS) & IS_FATAL) { fatal_seen = 1; break; }
++				delay(1);
++			}
++			uint32_t is2 = ufs_rd(REG_IS);
++			uint32_t dbr2 = ufs_rd(REG_UTRLDBR);
++			printf("KEBAB UFS: MARK_231_C dbr 0x%x IS 0x%x fatal %d\n",
++			    dbr2, is2, fatal_seen);
++			dma_sync(DMA_UTRL, sizeof(*utrd), false);
++			dma_sync(DMA_UCD, sizeof(*ucd), false);
++			printf("KEBAB UFS: 231-DW2 0x%08x ocs %u\n", utrd->dw2, utrd->dw2 & 0xf);
++			printf("KEBAB UFS: 231-RESP %02x %02x %02x %02x %02x %02x %02x %02x\n",
++			    ucd->resp[0], ucd->resp[1], ucd->resp[2], ucd->resp[3],
++			    ucd->resp[4], ucd->resp[5], ucd->resp[6], ucd->resp[7]);
++			ufs_wr(REG_IS, is2);
++			printf("KEBAB UFS: MARK_231_DONE\n");
++			kebab_log_dump_top();
++			ufs_fail();
++			return EIO;
++		}
++
++		ufs_fail();
++		printf("KEBAB UFS: 230-D EXIT l=%d t=%d f=0x%x DW7 0x%08x %s %s\n",
++		    legacy_fail, tur_fail, fatal, snap.dw7, hex, tag);
++		printf("KEBAB UFS: EXIT_REACHED\n");
++		kebab_log_dump_top();
++		return EIO;
++	}
++#ifndef KEBAB_226D_ONLY
++	printf("KEBAB UFS: MARK_PRE ringing slot 0\n");
 +	ufs_wr(REG_UTRLDBR, 1);
-+	printf("KEBAB UFS: MARK_B rung, DBR 0x%x IS 0x%x\n", ufs_rd(REG_UTRLDBR), ufs_rd(REG_IS));
++	printf("KEBAB UFS: MARK_WR doorbell write and barrier returned\n");
++#else
++	/* Task 230-D: the doorbell store is not part of this build. */
++	return EIO;
++#endif
++	printf("KEBAB UFS: MARK_DBR read DBR 0x%x\n", ufs_rd(REG_UTRLDBR));
++	printf("KEBAB UFS: MARK_B read IS 0x%x\n", ufs_rd(REG_IS));
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	printf("KEBAB UFS: MARK_C barrier done, DBR 0x%x IS 0x%x\n",
 +	    ufs_rd(REG_UTRLDBR), ufs_rd(REG_IS));
@@ -604,8 +975,13 @@ index 0000000..2c88a2b
 +kebab_phy_write_table(uintptr_t phy, const struct kebab_phi_write *table, size_t count)
 +{
 +	for (size_t i = 0; i < count; i++) {
++		if ((i & 7u) == 0u) {
++			printf("KEBAB COLD: tbl %u/%u off 0x%03x -> 0x%02x\n",
++			    (unsigned)i, (unsigned)count, table[i].offset, table[i].value);
++		}
 +		*(volatile uint32_t *)(phy + table[i].offset) = table[i].value;
 +	}
++	printf("KEBAB COLD: tbl done %u writes\n", (unsigned)count);
 +	__asm__ volatile("dsb sy" ::: "memory");
 +}
 +
@@ -690,13 +1066,40 @@ index 0000000..2c88a2b
 +	printf("KEBAB COLD: gdsc after 0x%08x\n", *gdsc);
 +
 +	{
-+		static const uint32_t br[] = { 0x77010, 0x77018, 0x7701c, 0x77020,
-+			0x7705c, 0x77064, 0x7709c, 0x770b8, 0x770cc };
++		/*
++		 * Task 243-A: the three lane symbol clocks (0x7701c, 0x77020, 0x770b8)
++		 * are left alone here.  Their source is the PHY PLL, and the vendor
++		 * enables them only after the PHY is initialised
++		 * (ufs_qcom_enable_lane_clks() runs after ufs_qcom_power_up_sequence()).
++		 * Forcing them on against a dead PLL is not what the vendor does.
++		 */
++		static const uint32_t br[] = { 0x77010, 0x77018,
++			0x7705c, 0x77064, 0x7709c, 0x770cc };
 +		for (unsigned i = 0; i < sizeof(br) / sizeof(br[0]); i++) {
 +			volatile uint32_t *r = (volatile uint32_t *)(gcc + br[i]);
 +			*r = (*r | 1u) & ~2u;
 +		}
-+		printf("KEBAB COLD: branches ungated\n");
++		printf("KEBAB COLD: branches ungated (6, symbol clks deferred)\n");
++		/*
++		 * Task 241-A: the early kebab_gcc_probe() dump scrolls off the console long
++		 * before the PHY sequence, so reprint the state that decides whether a PHY
++		 * reference clock can exist at all: the power domain and the four roots
++		 * behind the UFS branches (a root with ROOT_OFF set delivers nothing while
++		 * its branch still reads enabled).  Read only, no writes.
++		 */
++		{
++			static const struct { uint32_t off; const char *name; } rt[] = {
++				{ 0x77024, "axi  " }, { 0x7706c, "ice  " },
++				{ 0x77084, "unip " }, { 0x770a0, "phyax" },
++			};
++			printf("KEBAB COLD: gdsc 0x%08x\n", *gdsc);
++			for (unsigned i = 0; i < sizeof(rt) / sizeof(rt[0]); i++) {
++				uint32_t rc = *(volatile uint32_t *)(gcc + rt[i].off);
++				uint32_t rf = *(volatile uint32_t *)(gcc + rt[i].off + 4);
++				printf("KEBAB COLD: root %s cmd 0x%08x cfg 0x%08x\n",
++				    rt[i].name, rc, rf);
++			}
++		}
 +	}
 +
 +	/*
@@ -716,9 +1119,52 @@ index 0000000..2c88a2b
 +		}
 +	}
 +
-+	printf("KEBAB COLD: host phy soft reset\n");
-+	ufs_wr(REG_CFG1, ufs_rd(REG_CFG1) | (1u << 1));
-+	(void)ufs_rd(REG_CFG1);
++	/*
++	 * Task 243-A: the vendor brings the PHY up with the host controller
++	 * disabled.  ufshcd_hba_enable() stops the controller (HCE=0), then runs
++	 * ufs_qcom_hce_enable_notify(PRE_CHANGE) -> ufs_qcom_power_up_sequence(),
++	 * and only afterwards sets HCE=1.  ABL leaves this controller running, so
++	 * every earlier attempt calibrated the PHY while the controller was still
++	 * driving the UniPro/PHY interface.  Stop it first.
++	 */
++	printf("KEBAB COLD: hce stop (hce 0x%x hcs 0x%x)\n",
++	    ufs_rd(REG_HCE), ufs_rd(REG_HCS));
++	ufs_wr(REG_HCE, 0);
++	for (int i = 0; i < 200; i++) {
++		if ((ufs_rd(REG_HCS) & 1u) == 0) {
++			break;
++		}
++		delay(10);
++	}
++	printf("KEBAB COLD: hce stopped hce 0x%x hcs 0x%x\n",
++	    ufs_rd(REG_HCE), ufs_rd(REG_HCS));
++
++	/*
++	 * Task 242-A: this kernel never asserts CFG1.PHY_SOFT_RESET (bit1).
++	 *
++	 * 241-A proved that the assert itself is fatal here: it printed "cfg1
++	 * before 0x..." and then nothing at all, so the store that raises bit1
++	 * never retired and the `dsb sy` at the end of ufs_wr() never returned.
++	 * 236-A hit the same wall from the other side: with the bit left set by an
++	 * earlier attempt, the deassert after the calibration tables stalled
++	 * instead.  Both say the same thing about this SoC: the UFS controller
++	 * register window disappears shortly after that reset is asserted, and it
++	 * cannot be re-asserted from here without losing the ability to clear it.
++	 *
++	 * ABL brings the PHY up with the reset already released, which is exactly
++	 * the state the calibration tables and the SerDes start need. So: read the
++	 * bit, report it, and only if a previous boot left it set, clear it with a
++	 * single posted store - no barrier and no read-back, so a store that cannot
++	 * retire yet cannot wedge this CPU - and then go straight to the PHY window.
++	 */
++	{
++		uint32_t cfg1 = ufs_rd(REG_CFG1);
++		printf("KEBAB COLD: cfg1 entry 0x%08x bit1 %u\n", cfg1, (cfg1 >> 1) & 1u);
++		if (cfg1 & (1u << 1)) {
++			*(volatile uint32_t *)(su.regs + REG_CFG1) = cfg1 & ~(1u << 1);
++			printf("KEBAB COLD: cfg1 clear posted, no barrier\n");
++		}
++	}
 +
 +	printf("KEBAB COLD: phy power control\n");
 +	*(volatile uint32_t *)(phy + 0x0734) &= ~(1u << 5);
@@ -729,29 +1175,101 @@ index 0000000..2c88a2b
 +	printf("KEBAB COLD: phy calibrate (%u + %u writes)\n",
 +	    (unsigned)(sizeof(kebab_phy_rate_a) / sizeof(kebab_phy_rate_a[0])),
 +	    (unsigned)(sizeof(kebab_phy_second_lane) / sizeof(kebab_phy_second_lane[0])));
++	printf("KEBAB COLD: reg 0x0c08 <- 0x01\n");
 +	*(volatile uint32_t *)(phy + 0x0c08) = 0x01;
++	printf("KEBAB COLD: reg 0x0c08 written 0x%08x\n", *(volatile uint32_t *)(phy + 0x0c08));
 +	kebab_phy_write_table(phy, kebab_phy_rate_a,
 +	    sizeof(kebab_phy_rate_a) / sizeof(kebab_phy_rate_a[0]));
 +	kebab_phy_write_table(phy, kebab_phy_second_lane,
 +	    sizeof(kebab_phy_second_lane) / sizeof(kebab_phy_second_lane[0]));
++	printf("KEBAB COLD: reg 0x0c08 <- 0x00\n");
 +	*(volatile uint32_t *)(phy + 0x0c08) = 0x00;
++	printf("KEBAB COLD: calibration complete\n");
 +
-+	ufs_wr(REG_CFG1, ufs_rd(REG_CFG1) & ~(1u << 1));
-+	(void)ufs_rd(REG_CFG1);
-+	delay(1000);
++	{
++		int skip = 0;
++		if (PE_parse_boot_argn("kebab237a", &skip, sizeof(skip)) && skip != 0) {
++			kebab_237a = 1;
++		}
++	}
++	/*
++	 * Task 242-A: no controller register is touched between here and the PCS
++	 * poll; everything below is the PHY window at 0x01d87000.
++	 */
++	printf("KEBAB COLD: cfg1 untouched after calibration (242-A)\n");
 +
 +	printf("KEBAB COLD: serdes start\n");
 +	*(volatile uint32_t *)(phy + 0x0c00) |= 1u;
++	printf("KEBAB COLD: serdes started 0x%08x\n", *(volatile uint32_t *)(phy + 0x0c00));
 +	__asm__ volatile("dsb sy" ::: "memory");
-+	int ready = -1;
-+	for (int i = 0; i < 1000; i++) {
-+		if (*(volatile uint32_t *)(phy + 0x0d80) & 1u) {
-+			ready = i;
-+			break;
++
++	/* Task 243-A: the PLL is running now, so hand the lane clocks to the controller. */
++	{
++		static const uint32_t sym[] = { 0x7701c, 0x77020, 0x770b8 };
++
++		for (unsigned i = 0; i < sizeof(sym) / sizeof(sym[0]); i++) {
++			volatile uint32_t *r = (volatile uint32_t *)(gcc + sym[i]);
++			uint32_t v = *r;
++
++			*r = (v | 1u) & ~2u;
++			printf("KEBAB COLD: sym clk 0x%05x 0x%08x -> 0x%08x\n",
++			    sym[i], v, *r);
 +		}
-+		delay(1000);
++		printf("KEBAB COLD: symbol clocks ungated\n");
 +	}
-+	printf("KEBAB COLD: pcs %s after %d ms\n", ready < 0 ? "NOT-ready" : "ready", ready);
++
++	/*
++	 * Task 243-A: the controller is clocked from the PHY PLL, so a controller
++	 * register that still answers after the SerDes start is an indirect "the
++	 * PLL is up" signal even when the PCS register cannot be read.
++	 */
++	printf("KEBAB COLD: controller probe after serdes\n");
++	printf("KEBAB COLD: hcs after serdes 0x%08x hce 0x%x\n",
++	    ufs_rd(REG_HCS), ufs_rd(REG_HCE));
++
++	int ready = -1;
++	{
++		int skip = 0;
++		if (PE_parse_boot_argn("kebab238a", &skip, sizeof(skip)) && skip != 0) {
++			kebab_238a = 1;
++		}
++	}
++	if (kebab_238a) {
++		printf("KEBAB COLD: serdes ready check skipped (kebab238a=1)\n");
++	} else {
++		/*
++		 * Task 241-A: the vendor poll is back (10 us steps, up to 1 s) after a
++		 * settle delay, so the result separates "slow to lock" from "never locks".
++		 * The print before the first read keeps a stall distinguishable from a
++		 * timeout.
++		 */
++		uint32_t pcs = 0;
++		printf("KEBAB COLD: pcs poll start (phy+0x0d80)\n");
++		delay(5000);
++		for (int i = 0; i < 200; i++) {
++			pcs = *(volatile uint32_t *)(phy + 0x0d80);
++			if (pcs & 1u) {
++				ready = i;
++				break;
++			}
++			if ((i % 25) == 0) {
++				printf("KEBAB COLD: pcs poll %d raw 0x%08x\n", i, pcs);
++			}
++			delay(1000);
++		}
++		printf("KEBAB COLD: pcs raw 0x%08x %s i=%d\n", pcs,
++		    ready < 0 ? "NOT-ready" : "ready", ready);
++		if (ready < 0) {
++			/*
++			 * Task 242-A: stop here instead of walking into the controller
++			 * (QUNIPRO / host reset), which is what made 238-B and 239-A hang
++			 * with no readable last line.  Returning an error lets the rest of
++			 * the boot run and leaves the console photo uncluttered.
++			 */
++			printf("KEBAB COLD: MARK_242A serdes not locked, no controller access\n");
++			return EIO;
++		}
++	}
 +
 +	ufs_wr(REG_CFG1, ufs_rd(REG_CFG1) | (1u << 0));      /* QUNIPRO select */
 +	printf("KEBAB COLD: host reset\n");
@@ -792,25 +1310,6 @@ index 0000000..2c88a2b
 +#undef KEBAB_GCC_BASE
 +#undef KEBAB_PHY_BASE
 +	return 0;
-+}
-+
-+/*
-+ * KEBAB: zero a range inside the DMA window.  XNU's bzero() may use DC ZVA, which
-+ * faults on the device mapping ml_io_map gives us, so write words explicitly for
-+ * the firmware-reserved window.
-+ */
-+static void
-+kebab_dma_zero(uint32_t off, uint32_t len)
-+{
-+	if (su.firmware_dma) {
-+		volatile uint32_t *p = (volatile uint32_t *)(su.dma + off);
-+		for (uint32_t i = 0; i < len / 4; i++) {
-+			p[i] = 0;
-+		}
-+		__asm__ volatile("dsb sy" ::: "memory");
-+		return;
-+	}
-+	bzero((void *)(su.dma + off), len);
 +}
 +
 +static int
@@ -866,6 +1365,8 @@ index 0000000..2c88a2b
 +
 +	uint64_t rl = (uint64_t)ufs_rd(REG_UTRLBA) | ((uint64_t)ufs_rd(REG_UTRLBAU) << 32);
 +	uint64_t rt = (uint64_t)ufs_rd(REG_UTMRLBA) | ((uint64_t)ufs_rd(REG_UTMRLBAU) << 32);
++	kebab_226_utrl_rb = rl;
++	kebab_226_utmrl_rb = rt;
 +	printf("KEBAB UFS: readback UTRLBA 0x%llx UTMRBA 0x%llx\n",
 +	    (unsigned long long)rl, (unsigned long long)rt);
 +	if (rl != list || rt != tmlist) {
@@ -881,8 +1382,22 @@ index 0000000..2c88a2b
 +	 */
 +	printf("KEBAB UFS: start lists\n");
 +	ufs_wr(REG_UTRLRSR, 1);
-+	ufs_wr(REG_UTMRLRSR, 1);
-+	if (ufs_wait_reg(REG_UTRLRSR, 1, 1) || ufs_wait_reg(REG_UTMRLRSR, 1, 1)) {
++	if (kebab_225_have && kebab_225_mode == 2) {
++		/* Task 225-T1: UTMRLBA is programmed, the TM list stays stopped. */
++		kebab_225_actual = 2;
++		if (ufs_wait_reg(REG_UTRLRSR, 1, 1) || (ufs_rd(REG_UTMRLRSR) & 1) ||
++		    ufs_rd(REG_UTMRLDBR) != 0) {
++			printf("KEBAB UFS: MARK_225_TM_STOP_FAIL RSR 0x%x TRSR 0x%x TDBR 0x%x\n",
++			    ufs_rd(REG_UTRLRSR), ufs_rd(REG_UTMRLRSR), ufs_rd(REG_UTMRLDBR));
++			ufs_wr(REG_UTRLRSR, 0);
++			return EIO;
++		}
++	} else {
++		kebab_225_actual = 1;
++		ufs_wr(REG_UTMRLRSR, 1);
++	}
++	if (ufs_wait_reg(REG_UTRLRSR, 1, 1) ||
++	    (!(kebab_225_have && kebab_225_mode == 2) && ufs_wait_reg(REG_UTMRLRSR, 1, 1))) {
 +		printf("KEBAB UFS: run-stop registers did not take, RSR 0x%x TRSR 0x%x\n",
 +		    ufs_rd(REG_UTRLRSR), ufs_rd(REG_UTMRLRSR));
 +		ufs_wr(REG_UTRLRSR, 0);
@@ -895,7 +1410,9 @@ index 0000000..2c88a2b
 +		int ready = 0;
 +		for (int i = 0; i < 200; i++) {
 +			h = ufs_rd(REG_HCS);
-+			if ((h & (HCS_UTRLRDY | HCS_UTMRLRDY)) == (HCS_UTRLRDY | HCS_UTMRLRDY)) {
++			uint32_t want = HCS_UTRLRDY |
++			    ((kebab_225_have && kebab_225_mode == 2) ? 0u : HCS_UTMRLRDY);
++			if ((h & want) == want) {
 +				ready = 1;
 +				break;
 +			}
@@ -930,7 +1447,9 @@ index 0000000..2c88a2b
 +{
 +	(void)arg;
 +	(void)wait_result;
++#ifndef KEBAB_226D_ONLY
 +	ufs_wr(REG_UTRLDBR, 1);
++#endif
 +	kebab_ring_done = 1;
 +}
 +
@@ -1496,17 +2015,7 @@ index 0000000..2c88a2b
 +#undef KEBAB_FWLOG_SIZE
 +}
 +
-+/*
-+ * KEBAB: read-only apps-SMMU inventory for the UFS streams.
-+ *
-+ * Upstream sm8250.dtsi gives the UFS node
-+ *   iommus = <&apps_smmu 0x0e0 0>, <&apps_smmu 0x4e0 0>;
-+ * so the host may well be a *matched* stream that translates, in which case the
-+ * physical address this driver programs is not an IOVA.  The reference driver
-+ * for the 8 Pro claims the opposite (unmatched, physical DMA), so the live
-+ * state decides: print SMR/S2CR for both stream IDs plus the global fault
-+ * status.  Nothing is written.
-+ */
++/* Read global SMMU status before the first UFS command. */
 +static void
 +kebab_smmu_probe(void)
 +{
@@ -1527,15 +2036,6 @@ index 0000000..2c88a2b
 +	printf("KEBAB SMMU: scr0 0x%08x idr0 0x%08x idr1 0x%08x\n", scr0, idr0, idr1);
 +	printf("KEBAB SMMU: sgfsr 0x%08x sgfSyn0 0x%08x sgfSyn1 0x%08x\n", gfsr, gsyn0, gsyn1);
 +
-+	static const uint32_t sid[] = { 0x0e0, 0x4e0, 0x080, 0x060 };
-+	for (unsigned i = 0; i < sizeof(sid) / sizeof(sid[0]); i++) {
-+		uint32_t smr = *(volatile uint32_t *)(s + 0x800 + 4 * sid[i]);
-+		uint32_t s2cr = *(volatile uint32_t *)(s + 0xc00 + 4 * sid[i]);
-+		printf("KEBAB SMMU: sid 0x%03x smr 0x%08x s2cr 0x%08x (valid %u type %u cb %u)\n",
-+		    sid[i], smr, s2cr, (smr >> 31) & 1u, s2cr & 3u, (s2cr >> 12) & 0xfu);
-+	}
-+	printf("KEBAB SMMU: cbar0 0x%08x cbar1 0x%08x\n",
-+	    *(volatile uint32_t *)(s + 0x34), *(volatile uint32_t *)(s + 0x38));
 +#undef KEBAB_SMMU_BASE
 +#undef KEBAB_SMMU_SIZE
 +}
@@ -1592,49 +2092,6 @@ index 0000000..2c88a2b
 +#undef KEBAB_GCC_BASE
 +}
 +
-+/*
-+ * KEBAB: make the UFS streams bypass the apps-SMMU.
-+ *
-+ * The live SMMU has no match for the UFS stream IDs (SMR 0x0e0 / 0x4e0 read
-+ * valid=0), so the host is an "unmatched stream".  Whether that bypasses or
-+ * faults depends on sCR0.USFCFG; a fault on the very first descriptor fetch is
-+ * exactly what wedges the interconnect here.  Programming the two UFS entries as
-+ * S2CR TYPE=BYPASS (0b10) makes the translation explicit without touching the
-+ * display's entry at 0x080.
-+ *
-+ * Opt-in: kebabsmb=1.
-+ */
-+static void
-+kebab_smmu_bypass(void)
-+{
-+#define KEBAB_SMMU_BASE 0x15000000ULL
-+	int enabled = 0;
-+	if (!PE_parse_boot_argn("kebabsmmu", &enabled, sizeof(enabled)) || enabled == 0) {
-+		return;
-+	}
-+	uintptr_t s = ml_io_map((vm_offset_t)KEBAB_SMMU_BASE, 0xd0000);
-+	if (s == 0) {
-+		printf("KEBAB SMMU: cannot map for bypass\n");
-+		return;
-+	}
-+	printf("KEBAB SMMU: scr0 before 0x%08x\n", *(volatile uint32_t *)(s + 0x00));
-+
-+	static const uint32_t sid[] = { 0x0e0, 0x4e0 };
-+	for (unsigned i = 0; i < sizeof(sid) / sizeof(sid[0]); i++) {
-+		volatile uint32_t *smr = (volatile uint32_t *)(s + 0x800 + 4 * sid[i]);
-+		volatile uint32_t *s2cr = (volatile uint32_t *)(s + 0xc00 + 4 * sid[i]);
-+		/* S2CR first: TYPE = 0b10 (bypass), then make the SMR match the stream. */
-+		*s2cr = (*s2cr & ~0x3u) | 0x2u;
-+		*smr = (1u << 31) | (sid[i] & 0x7fffu);
-+		__asm__ volatile("dsb sy" ::: "memory");
-+		printf("KEBAB SMMU: sid 0x%03x s2cr 0x%08x smr 0x%08x\n",
-+		    sid[i], *s2cr, *smr);
-+	}
-+	printf("KEBAB SMMU: sgfsr 0x%08x sgfsyn0 0x%08x\n",
-+	    *(volatile uint32_t *)(s + 0x48), *(volatile uint32_t *)(s + 0x50));
-+#undef KEBAB_SMMU_BASE
-+}
-+
 +static int
 +kebab_ufs_init(void)
 +{
@@ -1658,7 +2115,6 @@ index 0000000..2c88a2b
 +	}
 +	kebab_gcc_enable();
 +	kebab_ice_probe();
-+	kebab_smmu_bypass();
 +	kebab_ufs_mark(0, 0xFFFF8000u);
 +
 +	int error = 0;
@@ -1708,49 +2164,62 @@ index 0000000..2c88a2b
 +	}
 +
 +	/*
-+	 * DMA window.  Either the firmware-reserved low window (kebablowdma=1,
-+	 * declared "Kebab UFS DMA" at 0x93000000 in the platform memory map, below
-+	 * the kernel window that starts at 0xC0000000) or a kernel allocation slid to
-+	 * a 16 KiB physical boundary.
++	 * Task 222: back to the 219 allocation - no physical upper bound, no low
++	 * address enforcement.  221 could not allocate below 4 GiB at all (the VM
++	 * manages nothing there), so the diagnostic needs the ordinary window.
 +	 */
-+	{
-+		int lowdma = 0;
-+		if (PE_parse_boot_argn("kebablowdma", &lowdma, sizeof(lowdma)) && lowdma != 0) {
-+			vm_offset_t va = ml_io_map((vm_offset_t)0x93000000ULL, 0x10000);
-+			if (va == 0) {
-+				printf("KEBAB UFS: cannot map the low DMA window\n");
-+				return ENOMEM;
-+			}
-+			su.dma = va;
-+			su.dma_pa = 0x93000000ULL;
-+			su.firmware_dma = 1;
-+			printf("KEBAB UFS: low DMA at 0x93000000 (firmware reserved)\n");
-+		} else {
-+			vm_offset_t dma_raw = 0;
-+			kern_return_t kr;
-+			printf("KEBAB UFS: kmem_alloc_contig %u bytes\n",
-+			    (unsigned int)(DMA_SIZE + 0x4000));
-+			kr = kmem_alloc_contig(kernel_map, &dma_raw, DMA_SIZE + 0x4000, 0xfff, 0, 0,
-+			    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
-+			printf("KEBAB UFS: kmem_alloc_contig -> 0x%x\n", (unsigned int)kr);
-+			if (kr != KERN_SUCCESS) {
-+				printf("KEBAB UFS: no contiguous DMA memory\n");
-+				return ENOMEM;
-+			}
-+			ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)dma_raw);
-+			if (!pn) {
-+				printf("KEBAB UFS: raw DMA page not found\n");
-+				return ENOMEM;
-+			}
-+			uint64_t raw_pa = ptoa_64(pn);
-+			uint64_t slide = (0x4000u - (raw_pa & 0x3fffu)) & 0x3fffu;
-+			su.dma = dma_raw + (vm_offset_t)slide;
-+			su.dma_pa = raw_pa + slide;
-+			printf("KEBAB UFS: raw pa 0x%llx slide 0x%llx -> pa 0x%llx\n",
-+			    (unsigned long long)raw_pa, (unsigned long long)slide,
-+			    (unsigned long long)su.dma_pa);
++	uint64_t dma_raw_pa = 0, dma_slide = 0;
++	if (kebab_233a) {
++		/*
++		 * Task 233-A: the firmware reserves 64 KiB at 0x94000000 (between PIL
++		 * Reserved, which ends at 0x92400000, and the scheduler heap at 0x9BC00000).
++		 * XNU cannot allocate there, so the window is mapped as device memory and no
++		 * cache maintenance is possible on it.
++		 */
++		vm_offset_t va = ml_io_map((vm_offset_t)0x94000000ULL, 0x10000);
++		if (va == 0) {
++			printf("KEBAB UFS: MARK_233A_NOMAP\n");
++			return ENOMEM;
 +		}
++		su.dma = va;
++		su.dma_pa = 0x94000000ULL;
++		firmware_win = 1;
++		printf("KEBAB UFS: MARK_233A window 0x%llx va 0x%llx\n",
++		    (unsigned long long)su.dma_pa, (unsigned long long)su.dma);
++	} else {
++	{
++		vm_offset_t dma_raw = 0;
++		kern_return_t kr;
++		printf("KEBAB UFS: kmem_alloc_contig %u bytes max_pnum 0\n",
++		    (unsigned int)(DMA_SIZE + 0x4000));
++		kr = kmem_alloc_contig(kernel_map, &dma_raw, DMA_SIZE + 0x4000, 0xfff,
++		    0, 0,
++		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT);
++		printf("KEBAB UFS: kmem_alloc_contig -> 0x%x\n", (unsigned int)kr);
++		if (kr != KERN_SUCCESS) {
++			printf("KEBAB UFS: MARK_222_ALLOC_FAIL kmem_alloc_contig 0x%x\n",
++			    (unsigned int)kr);
++			return ENOMEM;
++		}
++		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)dma_raw);
++		if (!pn) {
++			printf("KEBAB UFS: raw DMA page not found\n");
++			return ENOMEM;
++		}
++		uint64_t raw_pa = ptoa_64(pn);
++		uint64_t slide = (0x4000u - (raw_pa & 0x3fffu)) & 0x3fffu;
++		su.dma = dma_raw + (vm_offset_t)slide;
++		su.dma_pa = raw_pa + slide;
++		dma_raw_pa = raw_pa;
++		dma_slide = slide;
++		kebab_222_raw_pa = raw_pa;
++		kebab_222_slide = slide;
++		printf("KEBAB UFS: raw pa 0x%llx slide 0x%llx -> pa 0x%llx\n",
++		    (unsigned long long)raw_pa, (unsigned long long)slide,
++		    (unsigned long long)su.dma_pa);
 +	}
++	}
++
 +
 +	/*
 +	 * Only the physical address reaches the controller, and a 4 KiB page run is
@@ -1762,25 +2231,22 @@ index 0000000..2c88a2b
 +		    (unsigned long long)su.dma_pa);
 +		return EINVAL;
 +	}
-+	if (su.firmware_dma) {
-+		/*
-+		 * KEBAB: the window is firmware-reserved DRAM, so pmap_find_phys knows
-+		 * nothing about it; it is contiguous by construction.
-+		 */
-+		printf("KEBAB UFS: firmware DMA window, skipping the pmap walk\n");
-+	} else {
-+		printf("KEBAB UFS: verifying %u bytes of contiguity\n", (unsigned int)DMA_SIZE);
-+		for (vm_size_t off = 0; off < DMA_SIZE; off += 0x1000) {
-+			ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)(su.dma + off));
-+			if (!page || ptoa_64(page) != su.dma_pa + off) {
-+				printf("KEBAB UFS: noncontiguous DMA allocation at +0x%llx\n",
-+				    (unsigned long long)off);
-+				return ENOMEM;
-+			}
-+		}
-+		printf("KEBAB UFS: contiguity ok\n");
++	if (firmware_win) {
++		printf("KEBAB UFS: firmware window, skipping the pmap walk\n");
++		goto kebab_233_ready;
 +	}
-+	printf("KEBAB UFS: DMA PA 0x%llx size 0x%x (firmware must allow physical DMA)\n",
++	printf("KEBAB UFS: verifying %u bytes of contiguity\n", (unsigned int)DMA_SIZE);
++	for (vm_size_t off = 0; off < DMA_SIZE; off += 0x1000) {
++		ppnum_t page = pmap_find_phys(kernel_pmap, (addr64_t)(su.dma + off));
++		if (!page || ptoa_64(page) != su.dma_pa + off) {
++			printf("KEBAB UFS: noncontiguous DMA allocation at +0x%llx\n",
++			    (unsigned long long)off);
++			return ENOMEM;
++		}
++	}
++	printf("KEBAB UFS: contiguity ok\n");
++kebab_233_ready:
++	printf("KEBAB UFS: kernel DMA PA 0x%llx size 0x%x\n",
 +	    (unsigned long long)su.dma_pa, DMA_SIZE);
 +
 +	su.lun = 0;
@@ -1796,13 +2262,75 @@ index 0000000..2c88a2b
 +	}
 +
 +
++		{
++			int m = 0;
++			if (PE_parse_boot_argn("kebab224mode", &m, sizeof(m)) && m != 0) {
++				kebab_224_mode = m;
++				kebab_224_have = TRUE;
++			}
++			{
++				int m5 = 0;
++				if (PE_parse_boot_argn("kebab225mode", &m5, sizeof(m5)) && m5 != 0) {
++					kebab_225_mode = m5;
++					kebab_225_have = TRUE;
++				}
++			}
++			{
++				int d = 0;
++				if (PE_parse_boot_argn("kebab226d", &d, sizeof(d)) && d != 0) {
++					kebab_226d = 1;
++				}
++			}
++			{
++				int s = 0;
++				if (PE_parse_boot_argn("kebab231s", &s, sizeof(s)) && s != 0) {
++					kebab_231s = 1;
++				}
++			}
++			{
++				int a = 0;
++				if (PE_parse_boot_argn("kebab232a", &a, sizeof(a)) && a != 0) {
++					kebab_232a = 1;
++				}
++			}
++			{
++				int b = 0;
++				if (PE_parse_boot_argn("kebab232b", &b, sizeof(b)) && b != 0) {
++					kebab_232b = 1;
++				}
++			}
++			{
++				int w = 0;
++				if (PE_parse_boot_argn("kebab233a", &w, sizeof(w)) && w != 0) {
++					kebab_233a = 1;
++				}
++			}
++			{
++				int l = 0;
++				if (PE_parse_boot_argn("kebab234a", &l, sizeof(l)) && l != 0) {
++					kebab_234a = 1;
++				}
++			}
++		}
 +	{
 +		int cold = 0;
 +		if (PE_parse_boot_argn("kebabcold", &cold, sizeof(cold)) && cold != 0) {
 +			printf("KEBAB UFS: cold start requested\n");
 +			error = kebab_ufs_cold_start();
 +		} else {
-+			error = ufs_take_over_host();
++			{
++			int ring = 0;
++			boolean_t bad = FALSE;
++			if (!kebab_225_have || kebab_225_mode != 2) bad = TRUE;
++			if (!kebab_226d) bad = TRUE;
++			if (PE_parse_boot_argn("kebabring", &ring, sizeof(ring)) && ring) bad = TRUE;
++			if (bad) {
++				printf("KEBAB UFS: MARK_226_BADARGS mode=%d d=%d ring=%d\n",
++				    kebab_225_have ? kebab_225_mode : -1, kebab_226d, ring);
++				return EINVAL;
++			}
++		}
++		error = ufs_take_over_host();
 +		}
 +	}
 +	if (!error && kebab_ring_probe() == ENXIO) {
@@ -1810,6 +2338,17 @@ index 0000000..2c88a2b
 +	}
 +	if (!error) {
 +		static const uint8_t tur[6] = { 0x00 };
++		/*
++		 * Task 224-r2: diagnostic modes submit exactly one slot 0 TUR and then
++		 * close the path, so nothing can reach READ CAPACITY or the partition
++		 * probe below.  The ordinary retry loop is kept for non-diagnostic boots.
++		 */
++		if (kebab_224_have && (kebab_224_mode == 1 || kebab_224_mode == 2)) {
++			int tur_rc = ufs_scsi(tur, sizeof(tur), 0, false);
++			printf("KEBAB UFS: MARK_224_TUR_RETURN mode=%d rc=%d\n", kebab_224_mode, tur_rc);
++			su.failed = true;      /* closes the path; no second submission */
++			return tur_rc == 0 ? EIO : tur_rc;
++		}
 +		/* The first command after the bootloader may report a unit attention. */
 +		for (int i = 0; i < 3; i++) {
 +			error = ufs_scsi(tur, sizeof(tur), 0, false);
