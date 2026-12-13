@@ -9,11 +9,12 @@ Tested on a KB2000 (12+256, ColorOS 14, unlocked).
 | Stage | State |
 | --- | --- |
 | Mu-Silicium UEFI, menu, payload volume, DarwinBoot | working |
-| old-fw CI kernel build | working; the fork's Actions are disabled, so builds run from the temporary `stevedang67889/UniXNU-ci` mirror |
+| kernel build | CI runs from the maintained UniXNU Actions; the temporary `UniXNU-ci` mirror is retired |
 | source-level GICv3 (`pe_fiq.c` + `sleh_irq`) | ported from GFander's kebab tree and builds (`10063-kebab-gic-vtimer.patch`) |
 | hardware console | the source-GIC images currently show only colour bars, no text; the binary-GIC images still show the early log |
 | binary-GIC + UFS probe | `ufsprobe2` flashed; no green band 15 appeared, so `IOFindBSDRoot` is not reached |
-| UFS root (`rd=ufsroot0`) | not confirmed on hardware yet |
+| UFS PHY, link and host (2026-12-13) | up: the firmware runs the vendor QMP v4 sequence and reports `pcs ready 1 at 0 ms`, HCS 0x1cf with err 0, UIC link startup clean, both request lists installed |
+| UFS first command | blocked: the first doorbell descriptor fetch wedges the interconnect (0x05C6/0x900E); the missing layer is the `ufs-ddr` interconnect vote upstream casts through RPMh |
 | `bsd_init` bring-up (2026-11-03) | reached; retting `platform_stall_panic_or_spin`, `mac_policy_initmach` and `PE_lockdown_iokit` gets the kernel into `bsd_init` |
 | `IOFindBSDRoot` | not reached yet; the source-level early-root hook is staged, but the new CI kernel currently stops after the GIC bands and before `bsd_init` |
 
@@ -28,6 +29,21 @@ The framebuffer logger was made standalone for source-GIC builds (it maps
 images still show no text. The next diagnostic is a direct marker or UART.
 On the binary-GIC path the probes reach `bsd_init`; the current root blocker is
 the `IOFindBSDRoot` wait, which needs a source-level early hook.
+
+## UFS state (2026-12-13)
+
+The storage path is one layer from working.  The PHY is locked and the link is up:
+`KebabUfsClockDxe` runs the vendor `ufs_qcom_power_up_sequence()` in firmware (CFG1 PHY
+soft reset pulse, the 76 + 45 calibration writes, SerDes start) and the firmware log
+reports `[KUFSPHY] pcs raw 1 ready 1 at 0 ms`.  With the link up, the host reports
+`HCS 0x1cf` with `utrlrdy`, `utmrrdy`, `uicrdy` set and no error, UIC `DME_LINKSTARTUP`
+returns `IS 0x0`, and the adopt path installs both request lists.
+
+What is left is the data path: the first doorbell wedges the interconnect, which is what
+upstream avoids with the `icc_set_bw("ufs-ddr", ...)` vote in `ufs_qcom_icc_init()`
+before the controller and device are initialised.  This port has no RPMh/ICC path yet.
+`docs/bring-up.md` records each image, the measurements and the excluded directions
+(kernel-side CFG1, PCS reads, UIC DME commands, DMA window, SMMU detach).
 
 ## Layout
 
