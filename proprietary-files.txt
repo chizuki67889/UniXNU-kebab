@@ -16,15 +16,15 @@ DeviceTree.j120ap.im4p | IPSW iPad_Pro_HFR_17.7.11_21H461_Restore.ipsw | 3f612f6
 # over the framebuffer without cont_splash_region@9c000000.
 #   adb pull /sys/firmware/fdt live.dtb
 
-live.dtb | adb pull /sys/firmware/fdt | 8ba6ed34b8396102eac4d95769c56317aece50cf95b69cd3d98aa8353b27f293 | ./unixnu bootimg --dtb
+live.dtb | adb pull /sys/firmware/fdt | 8ba6ed34b8396102eac4d95769c56317aece50cf95b69cd3d98aa8353b27f293 | source of dts/kebab.dts (regenerating the board tree; not read by the build)
 
 # --- Mu-Silicium vendor drivers ---------------------------------------------
 # Extracted from the phone's own xbl.img; not committed. The platform DSC and FDF
 # reference them under Binaries/kebab.
 
-Binaries/kebab/QcomPkg/Drivers/UsbInitDxe | Project-Silicium/Device-Binaries (Binaries submodule of uefi-kebab) | published upstream in that repository | firmware only (USB not brought up)
-Binaries/kebab/QcomPkg/Drivers/UsbConfigDxe | Project-Silicium/Device-Binaries (Binaries submodule of uefi-kebab) | published upstream in that repository | firmware only (USB not brought up)
-Binaries/kebab/QcomPkg/Drivers/UsbDeviceDxe | Project-Silicium/Device-Binaries (Binaries submodule of uefi-kebab) | published upstream in that repository | firmware only (USB not brought up)
+Binaries/kebab/QcomPkg/Drivers/UsbInitDxe/UsbInitDxe.efi | Project-Silicium/Device-Binaries, Binaries submodule f878f991 at uefi-kebab 1c75965e | 96689d8b14a63e4908e8e668ad6913ca3f5a6f444dc6c8e366bcf2264f2fa86f | firmware only (USB not brought up)
+Binaries/kebab/QcomPkg/Drivers/UsbConfigDxe/UsbConfigDxe.efi | Project-Silicium/Device-Binaries, Binaries submodule f878f991 at uefi-kebab 1c75965e | 732f716cfdbf197d88ebf82c0b4a7b5487db671df2096de7e0279a2163fdef84 | firmware only (USB not brought up)
+Binaries/kebab/QcomPkg/Drivers/UsbDeviceDxe/UsbDeviceDxe.efi | Project-Silicium/Device-Binaries, Binaries submodule f878f991 at uefi-kebab 1c75965e | 3b417cef451fc4ad60ec0f914cd81a2528b378904cd452468738b210612d78ea | firmware only (USB not brought up)
 
 # --- Apple product node (not committed) --------------------------------------
 # The emulated /product node used with --iphone-identity comes from the donor

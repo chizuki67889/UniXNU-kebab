@@ -1,26 +1,21 @@
-# Copy to unixnu.local.toml in the UniXNU checkout (ignored by Git) to point the
-# build at local directories instead of fetching them. The command line
-# (--local, --local-drivers, --local-kits, --uefi, --kernel) takes precedence.
+# Copy to local.toml (ignored by Git) to point whole categories at local directories. Each
+# subdirectory is one module. The command line (--local, --local-drivers, ...) takes precedence.
 #
 # A kebab workspace usually looks like this:
-#
 #   ~/unixnu/UniXNU                 the build driver
 #   ~/unixnu/UniXNU-kebab           this repository
 #   ~/unixnu/UniXNU-sm8250-common   the SoC feed
-#   ~/Mu-Silicium                   Mu-Silicium with Platforms/OnePlus/kebabPkg
+#   ~/uefi-kebab                    the Mu-Silicium fork with kebabPkg
 #   ~/kebabwork                     captured inputs (live.dtb, kernel.macho, ...)
-
+#
+# Build inputs that are not modules (UEFI checkout, kernel, DTB, seed) belong in
+# unixnu.local.toml in the UniXNU checkout: [build] device, uefi, dtb, unique_chip_id.
 [local]
-# Component repositories (drivers/<Name> and kits/<Name> sources).
 drivers = "~/unixnu/drivers"
 kits = "~/unixnu/kits"
 
-[build]
-# UEFI tree for the firmware and payload steps. Overrides --uefi.
-uefi = "~/Mu-Silicium"
-
-[device]
-# Board name and the two host inputs that are not in any repository.
-device = "kebab"
-kernel = "~/kebabwork/kebab-kernel.macho"
-dtb = "~/kebabwork/live.dtb"
+# Format 2 also accepts source overrides in this file, for example:
+# [[source]]
+# kind = "soc"
+# name = "sm8250"
+# local = "../UniXNU-sm8250-common"

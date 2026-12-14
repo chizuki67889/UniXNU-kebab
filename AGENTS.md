@@ -32,8 +32,9 @@ The firmware step applies `board.toml` `[firmware] patches` — `Resources/MuPat
 
 The checkout is upstream UniXNU `main` (`46e73313`). `docs/patches/unixnu-bootimg-dtb.patch` is a framework patch that has to be applied by hand to that checkout (`git -C ../UniXNU apply ../UniXNU-kebab/docs/patches/unixnu-bootimg-dtb.patch`): upstream main appends the device tree to the kernel but leaves the header dtb field empty, and the 8T ABL rejects that. `scripts/package.sh --check` stops after deps, preflight and patches: it takes a
 minute and is the fastest way to tell whether pins, patches and configuration
-still resolve. Builds run on the machine that owns the phone; the repository's
-only workflow is the official `Porting record` check.
+still resolve. Builds run on the machine that owns the phone; the repository carries the
+official `package` workflow (manual dispatch, `UNIXNU_UNIQUE_CHIP_ID` secret) and
+the `Porting record` check that runs on push and pull request.
 
 For a single stage on a prepared tree:
 

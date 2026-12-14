@@ -85,10 +85,12 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-k
   that runs without a macOS host; it is the quickest way to confirm the
   configuration still resolves.
 
-Images are built on the machine that owns the phone, not in CI: a clean rebuild
-takes about 40 minutes (the kernel step dominates) and changing only boot
-arguments reuses everything and finishes in a few minutes. The one workflow this
-repository runs is the official `Porting record` check on push and pull request.
+Images are built on the machine that owns the phone: a clean rebuild takes about
+40 minutes (the kernel step dominates) and changing only boot arguments reuses
+everything and finishes in a few minutes. The repository carries the official
+`package` workflow (manual dispatch on a macOS runner, with the seed in the
+`UNIXNU_UNIQUE_CHIP_ID` secret) and the official `Porting record` check, which
+runs on push and pull request.
 
 The build checkout is upstream UniXNU `main` (`46e73313`) with the components it
 pins. Two patches in [`docs/patches/`](docs/patches/) are applied on top:

@@ -90,6 +90,9 @@ include_dirs = ["soc:dts"]
 # Firmware built from our Mu-Silicium tree.
 [firmware]
 preflight = ["scripts/kebab-firmware-preflight.py"]
+# Mu-Silicium submodules the board needs (Mu_Basecore comes from {edk2}, not from the fork).
+submodules = ["Binaries", "Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI",
+  "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
 # Applied to the edk2 (Mu_Basecore) checkout by the firmware step and reverted after
 # the build; the file lives in uefi-kebab.
 patches = ["Resources/MuPatches/mu-basecore-kebab.patch"]
@@ -184,3 +187,7 @@ sleep-disabled = 1
 # scripts/package.sh resolves the UniXNU checkout from this path, relative to
 # this repository.  Keep the sibling layout the porting guide uses.
 unixnu = "../UniXNU"
+
+# Defconfig for each OS profile; `unixnu release` uses it.
+[package.defconfig]
+"ipados-17.7.11-21H461" = "kebab_defconfig"
