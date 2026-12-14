@@ -300,6 +300,7 @@ procedure = [
   "Not started: no firmware load, QMI service probe or QRTR socket has been attempted on the device",
 ]
 findings = [
+  "The board.toml boot-image changes (ramdisk_compression, ramdisk_offset, ramdisk_max_bytes) and the DTS bootloader identification properties do not change the cellular inputs: no modem component, firmware or QMI/QRTR transport is selected yet.",
   "Cellular is outside the current scope: the port has not reached the baseband, so the modem stays in the state the bootloader leaves it in",
 ]
 completion = [
