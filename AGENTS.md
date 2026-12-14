@@ -11,7 +11,7 @@ deliberately absent is in [`docs/provenance.md`](docs/provenance.md).
 | Task | Required reading |
 | --- | --- |
 | Every change | [Porting](https://unixnu.com/porting/), [device repository](https://unixnu.com/porting/device-repository), [record guide](https://unixnu.com/porting/records) |
-| Hardware | [Device tree](https://unixnu.com/porting/device-tree), [matching](https://unixnu.com/drivers/device-tree-matching), `dts/kebab.dts`, `UniXNU-sm8250-common` |
+| Hardware | [Device tree](https://unixnu.com/porting/device-tree), [matching](https://unixnu.com/drivers/device-tree-matching), `dts/kebab.dts`, `UniXNU-sm8250-common` (`dts/sm8250.dtsi`, `kits/Sm8250Platform`) |
 | Firmware | [UEFI firmware](https://unixnu.com/porting/uefi-firmware), `docs/patches/`, `chizuki67889/uefi-kebab` |
 | Kernel | [Source and patches](https://unixnu.com/xnu/source-and-patches), [boot arguments](https://unixnu.com/xnu/boot-arguments), `patches/xnu/series` |
 | Images | [Prelink](https://unixnu.com/concepts/prelink), [payload](https://unixnu.com/concepts/payload), [packaging](https://unixnu.com/porting/packaging) |
@@ -28,9 +28,11 @@ payload, boot image and the manifest, with this repository, `UniXNU` and
 UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-kebab
 ```
 
-The firmware step applies `board.toml` `[firmware] patches` — `Resources/MuPatches/mu-basecore-kebab.patch` in `uefi-kebab` — to the edk2 (Mu_Basecore) checkout and runs the payload-region preflight (`scripts/kebab-firmware-preflight.py`), which also applies `docs/patches/darwinboot-kebab.patch` to the DarwinBoot component.
+The firmware step applies `board.toml` `[firmware] patches` — `Resources/MuPatches/mu-basecore-kebab.patch` in `uefi-kebab` — to the edk2 (Mu_Basecore) checkout and runs the preflight (`scripts/kebab-firmware-preflight.py`), which applies `docs/patches/darwinboot-kebab.patch` to the DarwinBoot component.
 
-The checkout is upstream UniXNU `main` (`46e73313`). `docs/patches/unixnu-bootimg-dtb.patch` is a framework patch that has to be applied by hand to that checkout (`git -C ../UniXNU apply ../UniXNU-kebab/docs/patches/unixnu-bootimg-dtb.patch`): upstream main appends the device tree to the kernel but leaves the header dtb field empty, and the 8T ABL rejects that. `scripts/package.sh --check` stops after deps, preflight and patches: it takes a
+The checkout is upstream UniXNU `main` (`46e73313`). `docs/patches/unixnu-bootimg-dtb.patch` is a framework patch that has to be applied by hand to that checkout (`git -C ../UniXNU apply ../UniXNU-kebab/docs/patches/unixnu-bootimg-dtb.patch`): upstream main appends the device tree to the kernel but leaves the header dtb field empty, and the 8T ABL rejects that.
+
+The hardware tree is format 2: `dts/kebab.dts` includes the SoC `sm8250.dtsi`, and the common ADT generator builds the ADT from the compiled tree, the OS profile identity and the board `[adt]` tables. `[payload.adt]` holds only the platform seed inputs and the DarwinBoot window; do not add a device ADT tool. The payload is the boot image Android ramdisk, published by `UniXNURamDiskDxe`; the firmware FD is the 3 MiB FVMAIN only. `scripts/package.sh --check` stops after deps, preflight and patches: it takes a
 minute and is the fastest way to tell whether pins, patches and configuration
 still resolve. Builds run on the machine that owns the phone; the repository carries the
 official `package` workflow (manual dispatch, `UNIXNU_UNIQUE_CHIP_ID` secret) and
@@ -44,15 +46,16 @@ For a single stage on a prepared tree:
 ./unixnu build kernel -D ../UniXNU-kebab
 ./unixnu build payload -D ../UniXNU-kebab --kernel <kernel.macho> --uefi ../uefi-kebab --unique-chip-id <hex>
 ./unixnu build firmware -D ../UniXNU-kebab --uefi ../uefi-kebab
-./unixnu bootimg -D ../UniXNU-kebab --uefi ../uefi-kebab --dtb <live.dtb> --ramdisk none
+./unixnu bootimg -D ../UniXNU-kebab --uefi ../uefi-kebab   # dtb from [bootimg] dtb, ramdisk = payload
 ```
 
 Outputs land under `out/kebab/ipados-17.7.11-21H461/kebab/`: `kernel/kernel.macho`,
 `payload/payload.img`, `boot/boot.img`, `package.manifest.json`.
 
-## Current stage (2026-12-13)
+## Current stage (2026-12-14)
 
-* Firmware, boot menu, payload volume and DarwinBoot are verified on hardware.
+* Firmware, boot menu, payload volume and DarwinBoot are verified on hardware (with the payload embedded in the FD).
+* 2026-12-14: the hardware tree moved to format 2 (SoC DTSI include, common ADT generator) and the payload moved to the standard initrd handoff (boot image ramdisk + UniXNURamDiskDxe + the SEC entry-argument HOB); the boot test of that path is the next step.
 * The kernel builds and boots to `bsd_init` and `mountroot`.
 * UFS: the PHY locks and the link is up from firmware (`pcs raw 1 ready 1 at
   0 ms`), the host is ready (`HCS 0x1cf`, `err 0`), UIC link startup is clean and
@@ -83,9 +86,13 @@ Each of these cost a flash cycle and is documented with its image in
   `docs/patches/mu-basecore-kebab.patch`.
 * The kernel must be loaded above `0x40000000` with a 3 GiB window, otherwise
   `arm_vm_init`'s early I/O page tables do not fit.
-* The boot image **must** carry the phone's own live device tree. ABL refuses to
-  hand over the framebuffer without `cont_splash_region@9c000000`, which shows up
-  as a black panel.
+* The boot image tree **must** keep `cont_splash_region@9c000000`; ABL refuses to
+  hand over the framebuffer without it, which shows up as a black panel. The
+  board DTS carries it.
+* The SEC must publish the entry-argument HOB (`DAEE82E6-...`) with the firmware
+  FDT address, or `UniXNURamDiskDxe` reports `no entry argument HOB` and the menu
+  has no entries. `uefi-kebab` SEC does; the FD/stack cache maintenance has to be
+  write-back-invalidate so the store survives.
 
 ## Probes (debugging technique)
 

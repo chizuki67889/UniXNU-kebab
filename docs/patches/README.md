@@ -10,21 +10,31 @@ repository.
 | `darwinboot-kebab.patch` | `drivers/DarwinBoot` (UniXNU component, pinned at `59fcf5d` by upstream main) | kebab load-address fix: prefer the base of DRAM, skip memory below `0x40000000` and retry `ExitBootServices` 16 times. The generic lowest fit lands at `0x7D000` and the kernel faults during relocation. Applied (idempotently) by `scripts/kebab-firmware-preflight.py` before the firmware build |
 | `mu-basecore-kebab.patch` | the `{edk2}` (Mu_Basecore) feed checkout | kebab boot fixes in the DXE core: the ExitBootServices notification guard (`Event.c`), the EBS checkpoint marks (`DxeMain.c`), `LockCapsuleInterface` returning early because that handler hangs here (`CapsuleService.c`), and `RamDisk.asl` dropped from the RamDiskDxe INF because `iasl` is unavailable. Applied by `board.toml` `[firmware] patches` from `Resources/MuPatches/mu-basecore-kebab.patch` in `uefi-kebab`, and reverted after the build |
 | `unixnu-bootimg-dtb.patch` | `scripts/unixnu/bootimg.py` in the UniXNU checkout | passes `--dtb` for header version 2 images: the OnePlus 8T ABL rejects an image whose dtb field is empty ("DTB image must not be empty"). Upstream main only appends the tree to the kernel, so this one is applied by hand to the build checkout |
-| `unixnu-old-fw-local-tweaks.patch` | UniXNU at `old-fw` | **historical**: the uncommitted framework tweaks the retired `old-fw` branch carried; kept for the record. The old-fw branch is tag `archive/old-fw-2026-12-kebab` |
-| `unixnu-adt-nodes.patch` | `scripts/unixnu/` in UniXNU | **historical**: the ADT node injection the old framework needed. On upstream main the device generates its ADT with `scripts/make-kebab-adt.py` (`[payload.adt] tool`), so this patch is no longer applied |
 | `mu-silicium-kebab.patch` | Mu-Silicium | **historical**: the first kebab platform changes (2026-10-30 base), superseded by `uefi-kebab`; kept only for the record |
-| `mu-kebab-ufs-bringup.patch` | Mu-Silicium (git patch, applies on top of the current fork) | the December firmware work: `KebabUfsClockDxe` (PHY bring-up, SMMU stream re-open), `KebabFwLogDxe`, `KebabRpmhProbeDxe`, `KebabBootLog`, `KebabRamDisk`, the DSC/FDF wiring and the frame-buffer console fixes. Identical to `chizuki67889/uefi-kebab@3b39662` |
+| `unixnu-old-fw-local-tweaks.patch` | UniXNU at `old-fw` | **historical**: the uncommitted framework tweaks the retired `old-fw` branch carried; kept for the record. The old-fw branch is tag `archive/old-fw-2026-12-kebab` |
+| `unixnu-adt-nodes.patch` | `scripts/unixnu/` in UniXNU | **historical**: the ADT node injection the old framework needed. Format 2 builds the ADT with the common generator from `dts/kebab.dts` and `dts/sm8250.dtsi`; no device ADT tool exists any more |
+| `mu-kebab-ufs-bringup.patch` | Mu-Silicium (git patch, applies on top of the fork before the initrd switch) | **historical**: the December firmware work that is now in `uefi-kebab` (KebabUfsClockDxe, KebabFwLogDxe, KebabRpmhProbeDxe, KebabBootLog and the console fixes). The fork has moved on to the standard initrd payload path |
+
+## XNU patch series
+
+`patches/xnu/series` lists the active board patches, applied in order to target-local
+XNU sources by the kernel step:
+
+| Patch | What it does |
+| --- | --- |
+| `10063-kebab-bringup.patch` | the bring-up: pexpert GIC/timer and console for the board, 4 KiB early boot, BSD UFS driver (`bsd/dev/kebab_ufs.c`), BSD init changes |
+| `10063-kebab-adt-ufshc.patch` | the follow-up for the format 2 ADT: `kebab_ufs.c` reads the UFS host from `/arm-io/ufshc` and translates the offset through `/arm-io` `ranges` |
+
+`docs/patches/xnu-history/` keeps the earlier iteration patches (staging markers,
+timed resets, probe variants) for the record; none is in the series.
 
 ## Where the firmware actually lives
 
 The kebab platform package is published as
 [`chizuki67889/uefi-kebab`](https://github.com/chizuki67889/uefi-kebab), a
-Mu-Silicium fork. `mu-kebab-ufs-bringup.patch` is the same delta as a patch, so
-the firmware can also be rebuilt from this repository alone by applying it to a
-clean Mu-Silicium checkout.
-
-`Platforms/OnePlus/kebabPkg/Driver/KebabRamDisk/` is tracked in `uefi-kebab`; the
-separate `KebabRamDisk` repository that used to carry it is retired.
+Mu-Silicium fork. The fork's recent commits are the kebab platform package, the
+UFS PHY bring-up, the SEC entry-argument HOB for the initrd handoff, and the
+Mu_Basecore patch in `Resources/MuPatches/mu-basecore-kebab.patch`.
 
 ## `mu-basecore-kebab.patch`
 

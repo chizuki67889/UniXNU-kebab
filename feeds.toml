@@ -6,4 +6,4 @@
 name = "sm8250"
 kind = "soc"
 git = "https://github.com/chizuki67889/UniXNU-sm8250-common"
-commit = "872f08ae48820388561336f8063765faad673a8c"
+commit = "6ad591d21972add3b83b88ff4abbabe58dc13c83"

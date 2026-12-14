@@ -1,0 +1,46 @@
+diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
+index 5032961..c1d69eb 100644
+--- a/bsd/dev/kebab_ufs.c
++++ b/bsd/dev/kebab_ufs.c
+@@ -2070,21 +2070,36 @@ kebab_ufs_init(void)
+ 	char want[64] = "userdata";
+ 
+ 	{
+-		DTEntry node;
++		DTEntry node, armio;
+ 		const void *prop = NULL;
++		uint64_t ranges[3];
+ 		uint64_t reg[2];
+ 		unsigned int size = 0;
+ 
+-		if (SecureDTLookupEntry(NULL, "/kebab-ufs", &node) != kSuccess ||
++		/*
++		 * Format 2 ADT: the UFS host is exported as /arm-io/ufshc, with its
++		 * reg an offset from the arm-io window base. The /arm-io ranges are
++		 * three little-endian u64 cells: offset 0, base, size.
++		 */
++		if (SecureDTLookupEntry(NULL, "/arm-io", &armio) != kSuccess ||
++		    SecureDTGetProperty(armio, "ranges", &prop, &size) != kSuccess ||
++		    size < sizeof(ranges)) {
++			printf("KEBAB UFS: no /arm-io ranges in the device tree\n");
++			return ENXIO;
++		}
++		memcpy(ranges, prop, sizeof(ranges));
++		if (SecureDTLookupEntry(NULL, "/arm-io/ufshc", &node) != kSuccess ||
+ 		    SecureDTGetProperty(node, "reg", &prop, &size) != kSuccess ||
+-		    size != sizeof(reg)) {
+-			printf("KEBAB UFS: no /kebab-ufs node in the device tree\n");
++		    size < sizeof(reg)) {
++			printf("KEBAB UFS: no /arm-io/ufshc node in the device tree\n");
+ 			return ENXIO;
+ 		}
+ 		/* ADT properties are only 4-byte aligned: copy the two LE uint64_t cells. */
+ 		memcpy(reg, prop, sizeof(reg));
++		reg[0] += ranges[1];
+ 		if (reg[0] != UFS_MMIO_BASE || reg[1] < UFS_MMIO_SIZE) {
+-			printf("KEBAB UFS: invalid absolute /kebab-ufs reg\n");
++			printf("KEBAB UFS: invalid /arm-io/ufshc reg 0x%llx size 0x%llx\n",
++			    (unsigned long long)reg[0], (unsigned long long)reg[1]);
+ 			return ENXIO;
+ 		}
+ 		PE_parse_boot_argn("ufsroot", want, sizeof(want));

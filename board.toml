@@ -119,15 +119,15 @@ packages = [
 ]
 defines = { ENABLE_SECUREBOOT = 0, DEVICE_MODEL = 0 }
 
-# Apple device tree for the kebab board. The hardware values come from this
-# device's own firmware: MADT (GICv3 0x17A00000 / 0x17A60000), MemoryMapLib
-# (DRAM base 0x80000000), and the UFS host controller measured at 0x01D84000.
+# ADT inputs. The hardware tree is dts/kebab.dts (SoC DTSI + board); the common
+# ADT generator reads the CPUs, DRAM window, GIC and UFS host from it and the
+# Apple identity from the OS profile. These tables add the board's product and
+# button nodes and the platform defaults.
 [payload.adt]
+# The common ADT generator builds the ADT from dts/kebab.dts (SoC DTSI + board)
+# and the OS profile: CPUs from /cpus, memory from /memory, the gic and ufshc
+# nodes from the DTS, and the Apple identity tables from the OS profile.
 owned_memory_size = "0xC0000000"   # DarwinBoot window: 256 MiB is too small for arm_vm_init
-tool = "scripts/make-kebab-adt.py"
-cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
-ipad_identity = false
-iphone_identity = true
 chip_id = "0x8250"
 unique_chip_id = "required"
 
@@ -171,10 +171,20 @@ tags_offset = 0x100
 dtb_offset = 0x1f00000
 
 [adt]
-# Absolute UFS host-controller window; the BSD UFS driver reads it from the
-# root /kebab-ufs node as two little-endian 64-bit cells.
-kebab_ufs_base = 0x01D84000
-kebab_ufs_size = 0x30000
+# The root identity (model iPad7,1, target-type J120, compatible J120AP first)
+# and the Apple security chosen keys come from the OS profile; the board keeps
+# its own product name and model in /product and its buttons node.
+[adt.product.string]
+product-name = "OnePlus 8T"
+product-description = "OnePlus 8T"
+model = "oneplus,kebab"
+
+[adt.buttons.string]
+compatible = "buttons"
+device_type = "buttons"
+
+[adt.buttons.strings]
+button-names = ["hold", "voldown", "volup"]
 
 [adt.chosen.u32]
 display-scale = 2
@@ -187,6 +197,9 @@ sleep-disabled = 1
 # scripts/package.sh resolves the UniXNU checkout from this path, relative to
 # this repository.  Keep the sibling layout the porting guide uses.
 unixnu = "../UniXNU"
+# boot_a is 96 MiB (0x6000000); verify refuses a larger boot.img. The payload
+# now travels in the image as its Android ramdisk.
+boot_partition_bytes = 0x6000000
 
 # Defconfig for each OS profile; `unixnu release` uses it.
 [package.defconfig]

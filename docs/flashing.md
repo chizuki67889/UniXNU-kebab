@@ -7,8 +7,8 @@ print `2fec8ba6`). The bootloader is unlocked (`verifiedbootstate=orange`).
 
 | Image | Partition | Notes |
 | --- | --- | --- |
-| `boot.img` (BootShim + firmware volume + payload region) | `boot_a` | `fastboot boot` is refused by ABL for unsigned images; `boot_a` is 96 MiB (`0x6000000`) |
-| payload FAT image | inside the firmware volume | raw FDF region at `0x00300000`, no partition is used; see `scripts/pack-bootimg.sh` |
+| `boot.img` (BootShim + 3 MiB firmware volume + payload ramdisk) | `boot_a` | `fastboot boot` is refused by ABL for unsigned images; `boot_a` is 96 MiB (`0x6000000`), which the ~74 MiB image fits |
+| payload FAT image | the boot image Android ramdisk | published by `UniXNURamDiskDxe` from `/chosen/linux,initrd-start`; no partition is used |
 | `userdata` image | `userdata` | destroys Android data, do it last |
 
 ## Where the images come from

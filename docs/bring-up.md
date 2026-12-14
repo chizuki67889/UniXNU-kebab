@@ -12,7 +12,19 @@ The authoritative summary of where the port stands is
 [`porting.toml`](../porting.toml), and the repository overview is
 [`README.md`](../README.md).
 
-## Current state (2026-12-13)
+## Current state (2026-12-14)
+
+The hardware tree and the ADT moved to the format 2 model: `dts/kebab.dts` now
+includes the shared `UniXNU-sm8250-common/dts/sm8250.dtsi` (CPUs, PSCI, GICv3,
+UFS host) instead of carrying the decompiled vendor tree, and the common ADT
+generator builds `kernel.macho.adt` from that tree, the OS profile identity and
+the board `[adt]` tables. The kernel reads the UFS host from `/arm-io/ufshc`
+(`10063-kebab-adt-ufshc.patch`). The payload moved from an FDF-embedded region
+(KebabRamDisk) to the standard initrd handoff: the FD is the 3 MiB FVMAIN only
+and the payload is the boot image's Android ramdisk, published by
+UniXNURamDiskDxe through the SEC entry-argument HOB.
+
+### State before that (2026-12-13)
 
 The PHY, the link and the host controller work: the firmware runs the vendor
 `ufs_qcom_power_up_sequence()` and reports `pcs raw 1 ready 1 at 0 ms`, the host

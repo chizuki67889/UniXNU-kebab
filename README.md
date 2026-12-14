@@ -9,29 +9,29 @@ One branch builds the iPadOS 17 profile; `--os 17` picks it.
 
 | Path | Contents |
 | --- | --- |
-| `porting.toml` | Subsystem inputs, findings, evidence and completion criteria (thirteen areas) |
-| `board.toml` | Device configuration, component selection, donor IPSW, firmware, payload and boot-image parameters |
+| `porting.toml` | Subsystem inputs, findings, evidence and completion criteria (fourteen areas) |
+| `board.toml` | Device configuration, component selection, donor IPSW, firmware, ADT, payload and boot-image parameters |
 | `feeds.toml` | Pinned SM8250 source |
 | `configs/kebab_defconfig` | Device kernel settings: device-tree platform, `ArmCpu`, native timer and PAN, source corecrypto and pthread. Device drivers the patches reference resolve to the weak definitions in `scripts/kebab_stubs.c`; `CONFIG_XNU_NATIVE_UFS` is off because storage is the BSD driver |
-| `dts/kebab.dts` | The board tree this unit runs: memory, CPU selection, peripherals and reserved regions |
-| `patches/xnu/series` | Board patch series (`10063-kebab-bringup.patch`) |
+| `dts/kebab.dts` | Board tree: includes the shared `sm8250.dtsi` (CPUs, PSCI, GICv3, UFS host) and adds the memory window and the splash reservation |
+| `patches/xnu/series` | Board patch series: the bring-up patch and the `/arm-io/ufshc` ADT patch |
 | `proprietary-files.txt` | Firmware input paths, sources and hashes; nothing there is committed |
 | `package/` | Device kit (`package/unixnu.toml`): boot menu configuration |
-| `scripts/` | Archive builders, the ADT generator, image packers, patchers and `package.sh` |
+| `scripts/` | Archive builders, patchers and `package.sh` |
 | `docs/bring-up.md` | Chronological hardware measurements and the images they produced |
 | `docs/provenance.md` | What is deliberately absent from this repository and how derived data is licensed |
-| `docs/patches/` | Firmware-side patches, including the UFS bring-up delta applied to `uefi-kebab` |
+| `docs/patches/` | Firmware and framework patches; `xnu-history/` keeps the earlier bring-up patch series |
 | `unixnu.lock` | Source pins written by `unixnu fetch` |
 
-## Status (2026-12-13)
+## Status (2026-12-14)
 
 Tested on a KB2000 (12+256, unlocked). Hardware observations are in
 `porting.toml`, the device record page and `docs/bring-up.md`.
 
 | Area | State |
 | --- | --- |
-| Firmware, boot menu, payload volume, DarwinBoot | verified on hardware; the boot image carries the phone's own live device tree |
-| Kernel build | `scripts/package.sh` builds it on a macOS runner; the `package` workflow runs the same command from this repository |
+| Firmware, boot menu, payload volume, DarwinBoot | verified on hardware; the boot image carries the board DTS (SoC DTSI + board), which keeps the splash reservation ABL needs |
+| Kernel build | `scripts/package.sh` builds it; the `package` workflow runs the same command on a macOS runner |
 | UFS PHY, link and host | up: `KebabUfsClockDxe` runs the vendor QMP v4 sequence in firmware and reports `pcs raw 1 ready 1 at 0 ms`; the host reads `HCS 0x1cf` with `utrlrdy`, `utmrrdy`, `uicrdy` set and no error, UIC `DME_LINKSTARTUP` returns `IS 0x0`, and both request lists are installed |
 | First UFS command | blocked: the first doorbell's descriptor fetch wedges the interconnect (`0x05C6/0x900E`). The layer upstream has and this port does not is the `ufs-ddr` interconnect vote (`icc_set_bw`) in `ufs_qcom_icc_init()` |
 | BSD init and root | `bsd_init` is reached and the boot continues to `mountroot`; `IOFindBSDRoot` waits for the root device, which is the blocked UFS command above |
@@ -41,11 +41,21 @@ Directions already ruled out on hardware, with the images that show it, are
 listed in `docs/bring-up.md`: kernel-side `REG_UFS_CFG1` writes, `phy+0x0d80`
 reads, UIC DME commands, DMA-window placement and the SMMU stream detach.
 
+## Device tree and ADT
+
+The hardware tree follows the format 2 model: `dts/kebab.dts` includes the
+shared `dts/sm8250.dtsi` from the SoC repository and adds the board's memory
+window and reservations. The common ADT generator builds the ADT from that
+compiled tree, the OS profile's Apple identity tables and the board's `[adt]`
+tables; the board's `[payload.adt]` supplies the platform seed inputs and the
+DarwinBoot window. The kernel reads the UFS host from `/arm-io/ufshc` (the
+`10063-kebab-adt-ufshc.patch` follow-up patch) and the GIC from `/arm-io/gic`.
+
 ## Development record
 
 Maintain [`porting.toml`](porting.toml) with every subsystem change. It records
 hardware, configuration, procedures, findings, evidence and completion criteria
-for thirteen areas. The documentation site renders this record; maintainers and
+for fourteen areas. The documentation site renders this record; maintainers and
 agents follow the [same guide](https://unixnu.com/porting/records). The
 `Porting record` check validates structure, component coverage and updates to
 findings or evidence for changed code:
@@ -56,7 +66,8 @@ python3 scripts/porting-record.py check --device ../UniXNU-kebab
 ```
 
 Owner split: this repository owns board wiring, the device tree, firmware
-selection, partition layout and packaging. Shared SM8250 resources belong to
+selection, partition layout and packaging. Shared SM8250 resources (the DTSI,
+config fragment and platform constants) belong to
 [UniXNU-sm8250-common](https://github.com/chizuki67889/UniXNU-sm8250-common);
 the UEFI firmware tree is
 [uefi-kebab](https://github.com/chizuki67889/uefi-kebab), a Mu-Silicium fork
@@ -65,7 +76,7 @@ that carries the kebab platform package.
 ## Build
 
 One command builds everything: dependencies, preflight, patches, kernel,
-package, firmware, payload, boot image and the manifest.
+package, payload, firmware, boot image and the manifest.
 
 ```sh
 UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-kebab
@@ -76,14 +87,17 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-k
   `UNIXNU_UNIQUE_CHIP_ID` secret.
 - Firmware inputs that are not in any repository are listed in
   [`proprietary-files.txt`](proprietary-files.txt): the handset's live device
-  tree, the IPSW members the OS profile pins, and the `xbl`-extracted UEFI
-  drivers the platform package references.
+  tree (the source of the DTS values), the IPSW members the OS profile pins, and
+  the `xbl`-extracted UEFI drivers the platform package references.
+- The firmware volume is the 3 MiB FVMAIN only. The payload FAT image travels in
+  the boot image as its Android ramdisk; `UniXNURamDiskDxe` publishes it from
+  `/chosen/linux,initrd-start`, whose FDT address the firmware SEC passes on in
+  an entry-argument HOB. The payload is no longer embedded in the FD.
 - Outputs land under `out/kebab/<profile>/<config>/` of the UniXNU checkout:
   `boot/boot.img`, `payload/payload.img`, `kernel/kernel.macho` and
   `package.manifest.json`.
-- `--check` stops after deps, preflight and patches, which is the only part
-  that runs without a macOS host; it is the quickest way to confirm the
-  configuration still resolves.
+- `--check` stops after deps, preflight and patches; it is the quickest way to
+  confirm the configuration still resolves.
 
 Images are built on the machine that owns the phone: a clean rebuild takes about
 40 minutes (the kernel step dominates) and changing only boot arguments reuses
@@ -106,13 +120,13 @@ fixed steps and the `board.toml` keys.
 Two details decide whether the panel shows anything, and both are expensive to
 rediscover:
 
-1. **The DTB must be the phone's own live device tree.** The tree shipped with
-   Mu-Silicium has no `cont_splash_region@9c000000`, so ABL logs
-   `ERROR: Could not get splash memory region node` and never hands the
-   framebuffer over: the panel stays on the stock boot logo. Dump the live tree
-   and pass it to `--dtb`.
+1. **The boot image tree must keep `cont_splash_region@9c000000`.** ABL logs
+   `ERROR: Could not get splash memory region node` when it is absent and never
+   hands the framebuffer over: the panel stays on the stock boot logo. The board
+   DTS carries it.
 2. **Header v2, 4096-byte pages**, kernel = BootShim + `SILICIUM_UEFI.fd`,
-   `kernel_offset 0x8000`, `tags_offset 0x100`, `dtb_offset 0x1f00000`.
+   `kernel_offset 0x8000`, `tags_offset 0x100`, `dtb_offset 0x1f00000`; the
+   payload is the Android ramdisk.
 
 `fastboot boot` is rejected by ABL; flash to `boot_a` and reboot.
 
@@ -125,7 +139,7 @@ rediscover:
 | Framebuffer / splash | `0x9C000000`, 1080 × 2400, 32 bpp | live DTB `cont_splash_region@9c000000` |
 | Panel | `oplus20828samsung_amb655x_1080_2400_cmd` (command mode) | live DTB |
 | Touch | Synaptics S3908, i2c `0xa94000` addr `0x4B`, IRQ GPIO39, reset GPIO38 | live DTB |
-| UEFI FD load region | `0x9FC00000`, `0x4600000` | `Resources/Configs/kebab.toml` in `uefi-kebab` |
+| UEFI FD load region | `0x9FC00000`, `0x300000` | `Resources/Configs/kebab.toml` in `uefi-kebab` |
 | GIC / timer | distributor `0x17A00000`, redistributor `0x17A60000` stride `0x20000`, virtual timer INTID 27, 19.2 MHz | live DTB, firmware log |
 | `userdata` | 233,492,557,824 bytes (57,005,019 × 4096), first LBA 4,748,320 | `fastboot getvar partition-size:userdata`, KB2000 GPT |
 

@@ -10,7 +10,7 @@ tree should be read.
 | Input | Source | Handling |
 |---|---|---|
 | `kernelcache.release.ipad7`, `DeviceTree.j120ap.im4p`, the two `.trustcache` members | Apple IPSW pinned in `board.toml` | fetched by `./unixnu ipsw fetch` into the build cache, never committed |
-| The handset's live device tree (`live.dtb`, `adb pull /sys/firmware/fdt`) | this OnePlus 8T | passed to `bootimg --dtb` from the build host, never committed |
+| The handset's live device tree (`live.dtb`, `adb pull /sys/firmware/fdt`) | this OnePlus 8T | the source of the SM8250 and kebab DTS values; not read by the build |
 | `Binaries/kebab/QcomPkg/Drivers/UsbInitDxe`, `UsbConfigDxe`, `UsbDeviceDxe` | extracted from the phone's own `xbl.img` | firmware only, not published |
 | Qualcomm/OnePlus firmware partitions (xbl, abl, tz, hyp, modem, adsp, …) | the phone | never read into the repository |
 
@@ -21,8 +21,8 @@ path, source, SHA-256 (or `not published`) and consumer.
 
 | File | What it is | Why it is here |
 |---|---|---|
-| `dts/kebab.dts` | the board device tree this unit runs, decompiled from the phone's own DTB and edited for the port | the boot image must carry the phone's own tree: ABL refuses to hand the framebuffer over without `cont_splash_region@9c000000`. The file is hardware description (no executable code); vendor `qcom,`/`oplus,` properties are kept verbatim so the firmware and the ADT agree on addresses |
-| the D22AP `/product` node (`--product-file`) | extracted from the donor IPSW's device tree, passed at build time | Apple product data is **not** committed: without the file the ADT emits a minimal OnePlus 8T product node, and its hash is recorded in `proprietary-files.txt` |
+| `dts/kebab.dts` | the board device tree this unit runs: the shared SM8250 nodes (from `UniXNU-sm8250-common/dts/sm8250.dtsi`, itself derived from the phone's own DTB and ACPI MADT) plus the board memory window and `cont_splash_region@9c000000` | the boot image must keep the splash reservation: ABL refuses to hand the framebuffer over without it. The file is hardware description (no executable code) |
+| Apple product identity | the OS profile `[adt.product]` tables and the board `[adt.product]` overrides | Apple product data is **not** committed: the profile supplies the identity the OS image expects and the board overrides the product name and model |
 
 Both files are inputs to a build step, not redistributions of a kernel or a
 firmware image.
