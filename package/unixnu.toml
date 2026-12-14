@@ -1,22 +1,20 @@
 version = 1
 
 [boot]
-timeout = 5
+timeout = 3
 default = "xnu"
 
-[ui]
-title = "UniXNU - OnePlus 8T"
+[kits]
+autoload = false
 
-# The config volume is a FAT image flashed to any partition: UniXNU scans every
-# SimpleFileSystem handle for \EFI\UniXNU\unixnu.toml. The kernel and its ADT
-# live next to this file under Payloads/.
+# The same file `unixnu build payload` writes into the payload image (see
+# scripts/unixnu/payload.py); kept here as the device kit's reference copy.
 [[entry]]
 id = "xnu"
-title = "Boot XNU (kebab)"
+title = "OnePlus 8T (kebab)"
 type = "xnu"
 path = "Payloads/kernel.macho"
-dtb = "Payloads/kernel.macho.adt"
-args = "-v serial=3 debug=0x14e"
+args = "-v rd=ufsroot0 ufsroot=userdata rootrw=0 keepsyms=1 kt_fixed_zones=120 kebabgcc=1 kebabfwlog=1"
 
 [[entry]]
 id = "reset"
@@ -25,7 +23,7 @@ type = "action"
 action = "reset"
 
 [[entry]]
-id = "exit"
-title = "Return to firmware"
+id = "shutdown"
+title = "Power off"
 type = "action"
-action = "exit"
+action = "shutdown"

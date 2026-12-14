@@ -90,6 +90,9 @@ include_dirs = ["soc:dts"]
 # Firmware built from our Mu-Silicium tree.
 [firmware]
 preflight = ["scripts/kebab-firmware-preflight.py"]
+# Applied to the edk2 (Mu_Basecore) checkout by the firmware step and reverted after
+# the build; the file lives in uefi-kebab.
+patches = ["Resources/MuPatches/mu-basecore-kebab.patch"]
 # {uefi} is the firmware checkout: chizuki67889/uefi-kebab, a Mu-Silicium fork that
 # carries the kebab platform package and KebabUfsClockDxe (UFS PHY bring-up, SMMU
 # stream re-open).  Pass it with --uefi or set [build] uefi in unixnu.local.toml.
@@ -131,7 +134,7 @@ unique_chip_id = "required"
 volume = "KEBABESP"
 size_mib = 64
 loader = "firmware"
-title = "kebab first boot: source 4K XNU to console"
+title = "OnePlus 8T (kebab)"
 dram_size = "0xC0000000"   # one 3 GiB DRAM window at 0xC0000000
 panic_screen = false
 # No entry probe: this is the baseline boot image.

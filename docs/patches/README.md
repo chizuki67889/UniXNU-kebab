@@ -11,8 +11,8 @@ the target repository.
 | `unixnu-adt-nodes.patch` | `scripts/unixnu/` in `UniXNU` | ADT nodes XNU looks up by property, and the bootimg DTB pass-through |
 | `unixnu-bootimg-dtb.patch` | `scripts/unixnu/bootimg.py` in `UniXNU` | passes `--dtb` for header version 2 images; without it `mkbootimg` writes an image ABL rejects with `DTB image must not be empty` |
 | `unixnu-old-fw-local-tweaks.patch` | `UniXNU` at `old-fw` | the uncommitted framework tweaks the retired `old-fw` branch carried (ADT node injection, bootimg v2 DTB, panic-screen scale, LLVM tarball); kept for the record |
-| `mu-silicium-kebab.patch` | Mu-Silicium | the first kebab platform changes (2026-10-30 base) |
-| `mu-basecore-kebab.patch` | the `Mu_Basecore` submodule | the `ExitBootServices` notify skip that lets the hand-off finish, plus the GIC/timer and USB header changes |
+| `mu-silicium-kebab.patch` | Mu-Silicium | **historical**: the first kebab platform changes (2026-10-30 base), superseded by `uefi-kebab`; kept only for the record |
+| `mu-basecore-kebab.patch` | the `{edk2}` (Mu_Basecore) feed checkout | the four kebab boot fixes in the DXE core: the ExitBootServices notification guard (`Event.c`), the EBS checkpoint marks (`DxeMain.c`), `LockCapsuleInterface` returning early because that handler hangs here (`CapsuleService.c`), and `RamDisk.asl` dropped from the RamDiskDxe INF because `iasl` is unavailable. Applied by `board.toml` `[firmware] patches` from `Resources/MuPatches/mu-basecore-kebab.patch` in `uefi-kebab`, and reverted after the build |
 | `mu-kebab-ufs-bringup.patch` | Mu-Silicium (git patch, applies on top of the current fork) | the December firmware work: `KebabUfsClockDxe` (PHY bring-up, SMMU stream re-open), `KebabFwLogDxe`, `KebabRpmhProbeDxe`, `KebabBootLog`, `KebabRamDisk`, the DSC/FDF wiring and the frame-buffer console fixes. Identical to `chizuki67889/uefi-kebab@3b39662` |
 
 ## Where the firmware actually lives

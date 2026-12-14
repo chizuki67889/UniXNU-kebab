@@ -22,9 +22,9 @@ live.dtb | adb pull /sys/firmware/fdt | 8ba6ed34b8396102eac4d95769c56317aece50cf
 # Extracted from the phone's own xbl.img; not committed. The platform DSC and FDF
 # reference them under Binaries/kebab.
 
-Binaries/kebab/QcomPkg/Drivers/UsbInitDxe | xbl.img (UEFIReader) | not published | firmware only (USB not brought up)
-Binaries/kebab/QcomPkg/Drivers/UsbConfigDxe | xbl.img (UEFIReader) | not published | firmware only (USB not brought up)
-Binaries/kebab/QcomPkg/Drivers/UsbDeviceDxe | xbl.img (UEFIReader) | not published | firmware only (USB not brought up)
+Binaries/kebab/QcomPkg/Drivers/UsbInitDxe | Project-Silicium/Device-Binaries (Binaries submodule of uefi-kebab) | published upstream in that repository | firmware only (USB not brought up)
+Binaries/kebab/QcomPkg/Drivers/UsbConfigDxe | Project-Silicium/Device-Binaries (Binaries submodule of uefi-kebab) | published upstream in that repository | firmware only (USB not brought up)
+Binaries/kebab/QcomPkg/Drivers/UsbDeviceDxe | Project-Silicium/Device-Binaries (Binaries submodule of uefi-kebab) | published upstream in that repository | firmware only (USB not brought up)
 
 # --- Apple product node (not committed) --------------------------------------
 # The emulated /product node used with --iphone-identity comes from the donor
