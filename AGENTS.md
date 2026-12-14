@@ -28,7 +28,9 @@ payload, boot image and the manifest, with this repository, `UniXNU` and
 UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-kebab
 ```
 
-The firmware step applies `board.toml` `[firmware] patches` — `Resources/MuPatches/mu-basecore-kebab.patch` in `uefi-kebab` — to the edk2 (Mu_Basecore) checkout and runs the payload-region preflight (`scripts/kebab-firmware-preflight.py`). `scripts/package.sh --check` stops after deps, preflight and patches: it takes a
+The firmware step applies `board.toml` `[firmware] patches` — `Resources/MuPatches/mu-basecore-kebab.patch` in `uefi-kebab` — to the edk2 (Mu_Basecore) checkout and runs the payload-region preflight (`scripts/kebab-firmware-preflight.py`), which also applies `docs/patches/darwinboot-kebab.patch` to the DarwinBoot component.
+
+The checkout is upstream UniXNU `main` (`46e73313`). `docs/patches/unixnu-bootimg-dtb.patch` is a framework patch that has to be applied by hand to that checkout (`git -C ../UniXNU apply ../UniXNU-kebab/docs/patches/unixnu-bootimg-dtb.patch`): upstream main appends the device tree to the kernel but leaves the header dtb field empty, and the 8T ABL rejects that. `scripts/package.sh --check` stops after deps, preflight and patches: it takes a
 minute and is the fastest way to tell whether pins, patches and configuration
 still resolve. Builds run on the machine that owns the phone; the repository's
 only workflow is the official `Porting record` check.

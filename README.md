@@ -89,6 +89,13 @@ Images are built on the machine that owns the phone, not in CI: a clean rebuild
 takes about 40 minutes (the kernel step dominates) and changing only boot
 arguments reuses everything and finishes in a few minutes. The one workflow this
 repository runs is the official `Porting record` check on push and pull request.
+
+The build checkout is upstream UniXNU `main` (`46e73313`) with the components it
+pins. Two patches in [`docs/patches/`](docs/patches/) are applied on top:
+`darwinboot-kebab.patch`, applied by the firmware preflight to the DarwinBoot
+component, and `unixnu-bootimg-dtb.patch`, applied by hand to the UniXNU
+checkout because upstream main only appends the device tree to the kernel while
+the OnePlus 8T ABL requires the header dtb field.
 See the [packaging script](https://unixnu.com/porting/packaging) page for the
 fixed steps and the `board.toml` keys.
 

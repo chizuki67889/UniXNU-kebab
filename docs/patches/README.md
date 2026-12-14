@@ -1,18 +1,18 @@
 # Local patches
 
 The trees these patch are upstream repositories or their submodules, which this
-device repository must not modify, so the changes are kept here as patches. They
-are applied by the packaging steps or by hand with `git apply` from the root of
-the target repository.
+device repository must not modify, so the changes are kept here as patches and
+applied by the pipeline or by hand with `git apply` from the root of the target
+repository.
 
 | Patch | Applies to | Purpose |
 | --- | --- | --- |
-| `darwinboot-kebab.patch` | `drivers/DarwinBoot` (`UniXNU/DarwinBoot`) | loads the kernel above `0x40000000` instead of the lowest fitting run, and logs each `ExitBootServices` attempt with its status, retrying 16 times |
-| `unixnu-adt-nodes.patch` | `scripts/unixnu/` in `UniXNU` | ADT nodes XNU looks up by property, and the bootimg DTB pass-through |
-| `unixnu-bootimg-dtb.patch` | `scripts/unixnu/bootimg.py` in `UniXNU` | passes `--dtb` for header version 2 images; without it `mkbootimg` writes an image ABL rejects with `DTB image must not be empty` |
-| `unixnu-old-fw-local-tweaks.patch` | `UniXNU` at `old-fw` | the uncommitted framework tweaks the retired `old-fw` branch carried (ADT node injection, bootimg v2 DTB, panic-screen scale, LLVM tarball); kept for the record |
+| `darwinboot-kebab.patch` | `drivers/DarwinBoot` (UniXNU component, pinned at `59fcf5d` by upstream main) | kebab load-address fix: prefer the base of DRAM, skip memory below `0x40000000` and retry `ExitBootServices` 16 times. The generic lowest fit lands at `0x7D000` and the kernel faults during relocation. Applied (idempotently) by `scripts/kebab-firmware-preflight.py` before the firmware build |
+| `mu-basecore-kebab.patch` | the `{edk2}` (Mu_Basecore) feed checkout | kebab boot fixes in the DXE core: the ExitBootServices notification guard (`Event.c`), the EBS checkpoint marks (`DxeMain.c`), `LockCapsuleInterface` returning early because that handler hangs here (`CapsuleService.c`), and `RamDisk.asl` dropped from the RamDiskDxe INF because `iasl` is unavailable. Applied by `board.toml` `[firmware] patches` from `Resources/MuPatches/mu-basecore-kebab.patch` in `uefi-kebab`, and reverted after the build |
+| `unixnu-bootimg-dtb.patch` | `scripts/unixnu/bootimg.py` in the UniXNU checkout | passes `--dtb` for header version 2 images: the OnePlus 8T ABL rejects an image whose dtb field is empty ("DTB image must not be empty"). Upstream main only appends the tree to the kernel, so this one is applied by hand to the build checkout |
+| `unixnu-old-fw-local-tweaks.patch` | UniXNU at `old-fw` | **historical**: the uncommitted framework tweaks the retired `old-fw` branch carried; kept for the record. The old-fw branch is tag `archive/old-fw-2026-12-kebab` |
+| `unixnu-adt-nodes.patch` | `scripts/unixnu/` in UniXNU | **historical**: the ADT node injection the old framework needed. On upstream main the device generates its ADT with `scripts/make-kebab-adt.py` (`[payload.adt] tool`), so this patch is no longer applied |
 | `mu-silicium-kebab.patch` | Mu-Silicium | **historical**: the first kebab platform changes (2026-10-30 base), superseded by `uefi-kebab`; kept only for the record |
-| `mu-basecore-kebab.patch` | the `{edk2}` (Mu_Basecore) feed checkout | the four kebab boot fixes in the DXE core: the ExitBootServices notification guard (`Event.c`), the EBS checkpoint marks (`DxeMain.c`), `LockCapsuleInterface` returning early because that handler hangs here (`CapsuleService.c`), and `RamDisk.asl` dropped from the RamDiskDxe INF because `iasl` is unavailable. Applied by `board.toml` `[firmware] patches` from `Resources/MuPatches/mu-basecore-kebab.patch` in `uefi-kebab`, and reverted after the build |
 | `mu-kebab-ufs-bringup.patch` | Mu-Silicium (git patch, applies on top of the current fork) | the December firmware work: `KebabUfsClockDxe` (PHY bring-up, SMMU stream re-open), `KebabFwLogDxe`, `KebabRpmhProbeDxe`, `KebabBootLog`, `KebabRamDisk`, the DSC/FDF wiring and the frame-buffer console fixes. Identical to `chizuki67889/uefi-kebab@3b39662` |
 
 ## Where the firmware actually lives
@@ -41,23 +41,12 @@ if (!SKIP_ALL && (Index != SKIP_INDEX)) {
 
 Set `SKIP_ALL` to 0 to notify normally and bisect by index with `SKIP_INDEX`.
 
-## `unixnu-adt-nodes.patch`
+## `unixnu-bootimg-dtb.patch`
 
-Two changes in `scripts/unixnu/`:
-
-1. `bootimg.py` passes `--dtb` for header version 2 images.
-2. `devicetree.py` gains `_inject_xnu_nodes`, which appends the nodes XNU looks
-   up but the tagged-node path does not produce:
-
-   | Node or property | Why XNU wants it |
-   | --- | --- |
-   | `arm-io/gic` `interrupt-controller = "master"` | `SecureDTFindEntry("interrupt-controller", "master")` finds the PIC by this string |
-   | `arm-io/timer` | `pe_arm_map_interrupt_controller()` needs a timer node, otherwise `ml_init_timebase` never runs |
-   | `gic` `virtual-timer-intid = 27` | the virtual timer INTID the GIC driver arms |
-   | `/pram` + `/chosen/embedded-panic-log-size` | the panic log region the kernel writes and the loader reads back |
-
-   The region defaults to `0x17F00000`/1 MiB inside the 3 GiB window at
-   `0xC0000000` and can be moved with a `[pram]` table in `board.toml`.
+One change in `scripts/unixnu/bootimg.py`: when `header_version` is 2 or more,
+write the patched tree next to the kernel and pass `--dtb` to `mkbootimg`. The
+same tree is already appended to the kernel (`Image.gz-dtb`), which is what the
+loader reads; the header field is what the ABL checks.
 
 ## Skipping a kernel function at runtime
 

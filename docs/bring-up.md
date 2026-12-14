@@ -2,6 +2,10 @@
 
 **How to read this record.** It is an append-only chronological log: each dated
 section states an image, what was measured on the phone, and what it excluded.
+The measurements below were taken against the retired `old-fw` framework (tag
+`archive/old-fw-2026-12-kebab` in the UniXNU checkout); on 2026-12-14 the build
+environment moved to upstream UniXNU `main` (`46e73313`) with the components it
+pins, and `docs/patches/` carries the kebab-side patches that go on top.
 Earlier sections describe states that no longer exist (the binary-GIC stub, the
 checkpoint ring, the old-fw kernel); keep them as history, not as instructions.
 The authoritative summary of where the port stands is
