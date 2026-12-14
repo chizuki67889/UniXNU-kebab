@@ -155,6 +155,11 @@ kernel_args = [
 # The dtb passed to mkbootimg MUST be the phone's own live device tree: the one
 # shipped in Mu-Silicium has no cont_splash_region@9c000000 and ABL then refuses
 # to hand the framebuffer over, which shows up as a black screen.
+[bootimg]
+# Relative to the build tree (out/<device>/<profile>/<config>/tree); the kernel
+# preflight compiles dts/kebab.dts there as device-tree/hardware.dtb.
+dtb = "../device-tree/hardware.dtb"
+
 [bootimg.image]
 header_version = 2
 pagesize = 4096
