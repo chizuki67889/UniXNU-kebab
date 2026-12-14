@@ -1,1 +1,5 @@
 * text=auto eol=lf
+
+# Patches carry the line endings of the files they apply to:
+# the edk2 (Mu_Basecore) files use CRLF, so keep the patch bytes verbatim.
+*.patch -text
