@@ -55,7 +55,8 @@ Outputs land under `out/kebab/ipados-17.7.11-21H461/kebab/`: `kernel/kernel.mach
 ## Current stage (2026-12-14)
 
 * Firmware, boot menu, payload volume and DarwinBoot are verified on hardware (with the payload embedded in the FD).
-* 2026-12-14: the hardware tree moved to format 2 (SoC DTSI include, common ADT generator) and the payload moved to the standard initrd handoff (boot image ramdisk + UniXNURamDiskDxe + the SEC entry-argument HOB); the boot test of that path is the next step.
+* 2026-12-14: the hardware tree moved to format 2 (SoC DTSI include, common ADT generator) and the payload moved to the standard initrd handoff (boot image ramdisk + UniXNURamDiskDxe + the SEC entry-argument HOB). The first hardware test failed at the ABL: the boot image is rejected before the kernel runs ("image destroyed"); the full vendor DTB and a 64 MiB raw ramdisk fail the same way. The last booting images had no Android ramdisk; isolating the ABL trigger is the next step.
+* Working fallback image: `unixnu-8t/out/noBootLog247-S-boot.img` (FD-embedded payload, no ramdisk).
 * The kernel builds and boots to `bsd_init` and `mountroot`.
 * UFS: the PHY locks and the link is up from firmware (`pcs raw 1 ready 1 at
   0 ms`), the host is ready (`HCS 0x1cf`, `err 0`), UIC link startup is clean and

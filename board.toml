@@ -168,7 +168,15 @@ header_version = 2
 pagesize = 4096
 kernel_offset = 0x8000
 tags_offset = 0x100
+# Stock offsets: the ramdisk at 0x01000000, the DTB at 0x01f00000. The 64 MiB
+# payload is packed into independently compressed 1 MiB chunks (UNXNFAT1, 7.3
+# MiB) that UniXNURamDiskDxe decodes on read; a raw 64 MiB ramdisk made ABL
+# reject the image ("The current image(boot/recovery) have been destroyed").
+ramdisk_offset = 0x1000000
 dtb_offset = 0x1f00000
+ramdisk_compression = "uefi-chunks"
+# 14 MiB keeps the packed ramdisk below the DTB at 0x01f00000.
+ramdisk_max_bytes = 0xe00000
 
 [adt]
 # The root identity (model iPad7,1, target-type J120, compatible J120AP first)

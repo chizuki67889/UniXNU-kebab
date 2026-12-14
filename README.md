@@ -90,9 +90,16 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-k
   tree (the source of the DTS values), the IPSW members the OS profile pins, and
   the `xbl`-extracted UEFI drivers the platform package references.
 - The firmware volume is the 3 MiB FVMAIN only. The payload FAT image travels in
-  the boot image as its Android ramdisk; `UniXNURamDiskDxe` publishes it from
+  the boot image as its Android ramdisk (`ramdisk_compression = "uefi-chunks"`,
+  7.3 MiB packed); `UniXNURamDiskDxe` publishes it from
   `/chosen/linux,initrd-start`, whose FDT address the firmware SEC passes on in
   an entry-argument HOB. The payload is no longer embedded in the FD.
+- **Under test:** the format 2 boot image is currently rejected by the OnePlus
+  8T ABL before the kernel runs ("The current image(boot/recovery) have been
+  destroyed and can not boot"). The rejection is not caused by the DTB (the full
+  vendor DTB fails the same way) nor by the raw 64 MiB ramdisk size (the packed
+  7.3 MiB ramdisk fails too); the last booting images had no Android ramdisk.
+  The ABL trigger is still being isolated.
 - Outputs land under `out/kebab/<profile>/<config>/` of the UniXNU checkout:
   `boot/boot.img`, `payload/payload.img`, `kernel/kernel.macho` and
   `package.manifest.json`.

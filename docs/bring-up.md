@@ -24,6 +24,17 @@ the board `[adt]` tables. The kernel reads the UFS host from `/arm-io/ufshc`
 and the payload is the boot image's Android ramdisk, published by
 UniXNURamDiskDxe through the SEC entry-argument HOB.
 
+**Hardware test (2026-12-14 late).** The format 2 boot image is rejected by the
+ABL before the kernel runs: "The current image(boot/recovery) have been
+destroyed and can not boot." Variants tried: raw 64 MiB ramdisk at 0x01000000
+and at 0x02000000; the packed `uefi-chunks` ramdisk (7.65 MiB) at 0x01000000
+with the DTB at 0x01f00000; the same with the vendor `qcom,msm-id`/`qcom,board-id`
+and `oplus` ids in the DTB; and the same with the full vendor DTB, which also
+fails. Every image that booted before had no Android ramdisk (the payload was
+embedded in the FD), so the next test builds the new kernel with `--ramdisk none`
+to separate the ramdisk from the kernel/DTB. The working fallback is
+`unixnu-8t/out/noBootLog247-S-boot.img`.
+
 ### State before that (2026-12-13)
 
 The PHY, the link and the host controller work: the firmware runs the vendor

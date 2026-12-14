@@ -7,7 +7,15 @@
 
 / {
     model = "OnePlus 8T";
-    compatible = "oneplus,kebab", "qcom,sm8250", "qcom,kona";
+    // The bootloader identifies the board from the DTB: the Qualcomm SoC/board
+    // ids and the OnePlus DT id/PCB range are the values the stock kebab DTB
+    // carries. Without them ABL refuses the boot image ("The current
+    // image(boot/recovery) have been destroyed and can not boot").
+    compatible = "oneplus,kebab", "qcom,kona-mtp", "qcom,kona", "qcom,mtp", "qcom,sm8250";
+    qcom,msm-id = <0x164 0x20001>;
+    qcom,board-id = <0x10008 0x00>;
+    oplus,dtsi_no = <0x4d5d>;
+    oplus,pcb_range = <0x00 0x38>;
 
     // The bring-up declares one contiguous window in the first DRAM bank region,
     // 0x80000000 + 3 GiB; DarwinBoot places the kernel window inside it and the
