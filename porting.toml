@@ -51,6 +51,12 @@ result = "Format 2 board description with the SM8250 SoC feed and the five compo
 kind = "source"
 reference = "porting.toml"
 result = "Thirteen areas with measured facts; python3 scripts/porting-record.py check --device ../UniXNU-kebab passes."
+[[area.evidence]]
+kind = "device"
+reference = "docs/bring-up.md"
+command = "fastboot flash boot_a out/kebab/ipados-17.7.11-21H461/kebab/boot/boot.img; fastboot reboot"
+revision = "f2e686a985e3531c03a934f3cbe554223993e732"
+result = "The UEFI-stack diagnostic image (boot.img fda9930..., kernel 2d093b3c...) and the normal UTRL image (boot.img f40dfe76..., kernel 251b7a17...) boot the UniXNU menu; selecting xnu ends at MARK_231_PRE / MARK_PRE followed by a 900E crash port. The UEFI stack binding/read success is unconfirmed."
 
 [[area]]
 id = "firmware"
@@ -97,6 +103,12 @@ reference = "docs/bring-up.md"
 command = "fastboot flash boot_a out/kebab/ipados-17.7.11-21H461/kebab/boot/boot.img; fastboot reboot"
 revision = "c161729e3340dc13790f8ad16160b56dd85d7622"
 result = "The firmware reached the UniXNU menu with the staged live firmware FDT (sha256 8ba6ed34...) and the xnu entry launched the kernel (2d093b3c...). The kernel reaches bsd_init and vfs_mountroot and loops on the UFS root (KEBAB UFS: root unavailable: 22; bdswp open failed 19; cannot mount root error 19); no panic is visible. Screenshot sha256 651f78c3...."
+[[area.evidence]]
+kind = "device"
+reference = "docs/bring-up.md"
+command = "fastboot flash boot_a out/kebab/ipados-17.7.11-21H461/kebab/boot/boot.img; fastboot reboot"
+revision = "f2e686a985e3531c03a934f3cbe554223993e732"
+result = "Firmware 35b4ab2... adds QcomUfsDxe and EDK2 UfsPassThruDxe/ScsiBusDxe/ScsiDiskDxe and removes the vendor UFSDxe; FVMAIN contains the stack. The menu boots; XNU still stops at MARK_PRE -> 900E. The UEFI stack binding/read success is unconfirmed."
 
 [[area]]
 id = "cpu"
@@ -189,6 +201,12 @@ reference = "docs/bring-up.md"
 command = "fastboot flash boot_a out/kebab/ipados-17.7.11-21H461/kebab/boot/boot.img; fastboot reboot"
 revision = "c161729e3340dc13790f8ad16160b56dd85d7622"
 result = "The source-built kernel reaches bsd_init and vfs_mountroot; the panel logs KEBAB UFS HCS 0x1cf, root unavailable: 22, bdswp: open failed 19 for dev 0x6000000 and cannot mount root, error = 19; the UFS root loop repeats without a visible panic."
+[[area.evidence]]
+kind = "device"
+reference = "docs/bring-up.md"
+command = "fastboot flash boot_a out/kebab/ipados-17.7.11-21H461/kebab/boot/boot.img; fastboot reboot"
+revision = "f2e686a985e3531c03a934f3cbe554223993e732"
+result = "Normal UTRL image 251b7a17 with the UEFI UFS stack still ends at MARK_PRE -> 900E; the source kernel reached bsd_init/vfs_mountroot only when no ring was attempted. UFS root remains unavailable."
 
 [[area]]
 id = "display"
@@ -348,6 +366,12 @@ reference = "docs/bring-up.md"
 command = "fastboot flash boot_a out/kebab/ipados-17.7.11-21H461/kebab/boot/boot.img; fastboot reboot"
 revision = "c161729e3340dc13790f8ad16160b56dd85d7622"
 result = "The KB2000 booted the 2026-12-19 build (boot.img sha256 f42cf528..., kernel 2d093b3c...) to the UniXNU menu; selecting the xnu entry started the kernel with the format-2 ADT. The kernel reaches bsd_init and vfs_mountroot and loops on the UFS root: KEBAB UFS: root unavailable: 22, bdswp: open failed 19 for dev 0x6000000, vfs_mountroot: can't setup bdevp, cannot mount root, error = 19. No panic is visible. Screenshot sha256 651f78c3...."
+[[area.evidence]]
+kind = "device"
+reference = "docs/bring-up.md"
+command = "fastboot flash boot_a out/kebab/ipados-17.7.11-21H461/kebab/boot/boot.img; fastboot reboot"
+revision = "f2e686a985e3531c03a934f3cbe554223993e732"
+result = "Images fda9930... (kernel 2d093b3c, diagnostic flags) and f40dfe76... (kernel 251b7a17, normal UTRL args) boot the menu and reach XNU; both end at the first doorbell, MARK_PRE -> 900E. The UEFI stack does not unblock the first doorbell."
 
 [[area]]
 id = "diagnostics"
@@ -444,4 +468,7 @@ limits = [
 next_action = [
   "Record the modem firmware files and partitions in proprietary-files.txt before selecting a cellular component",
 ]
-evidence = []
+[[area.evidence]]
+kind = "source"
+reference = "docs/bring-up.md"
+result = "The 2026-12-19 board.toml boot-argument change enables the normal UFS test and firmware-log scan; no modem, firmware or QMI/QRTR input changes, so cellular stays planned."
