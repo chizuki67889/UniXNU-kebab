@@ -3008,3 +3008,8 @@ with upstream UniXNU `d85c45e8` and `uefi-kebab` `fe6fb2bf`, completed:
 ArmDTPlatform `e8bd8d5`, DarwinBoot `f4fda813` and XnuPrelink `6f4a567b` from
 the synced framework. The image was flashed to `boot_a` on the KB2000 on
 2026-12-19 08:56; the handset left fastboot without a 900E crash port.
+
+The 2026-12-19 built image (`boot.img` sha256 `f42cf528...`) reached the UniXNU
+menu on the KB2000. The xnu entry started the source-built kernel (`2d093b3c...`)
+and XNU log output appeared on the panel; the furthest stage is being recorded
+from the captured screen photo.

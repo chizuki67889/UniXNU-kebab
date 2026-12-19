@@ -58,7 +58,7 @@ Outputs land under `out/kebab/ipados-17.7.11-21H461/kebab/`: `kernel/kernel.mach
 * Firmware, boot menu, payload volume and DarwinBoot are verified on hardware.
 * 2026-12-19: the format-2 boot image with the handset's live device tree as the boot image firmware FDT (`.cache/firmware/live.dtb` -> `device-tree/firmware.dtb`) reaches the UniXNU menu with the xnu entry (`v-olddtb.img`). The same image with the minimal format-2 `hardware.dtb`, and a build with the Mu-Silicium kebab tree, return to fastboot.
 * The old-fw images `noBootLog247-S-boot.img` / `noBootLog251-A-boot.img` boot when flashed directly (FD-embedded payload, no ramdisk).
-* The old-fw kernel builds and boots to `bsd_init` and `mountroot`; the source-built upstream kernel has not yet been validated past the boot image on the handset.
+* The 2026-12-19 build's xnu entry launches the source-built upstream kernel and prints XNU log output; the furthest stage awaits the captured screen photo. The old-fw kernel builds and boots to `bsd_init` and `mountroot`.
 * UFS: the PHY locks and the link is up from firmware (`pcs raw 1 ready 1 at
   0 ms`), the host is ready (`HCS 0x1cf`, `err 0`), UIC link startup is clean and
   both request lists are installed. The first doorbell's descriptor fetch wedges

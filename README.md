@@ -34,7 +34,7 @@ Tested on a KB2000 (12+256, unlocked). Hardware observations are in
 | Kernel build | `scripts/package.sh` builds it with upstream UniXNU `d85c45e8`; the `package` workflow runs the same command on a macOS runner and needs the proprietary inputs under `.cache/firmware` |
 | UFS PHY, link and host | up: `KebabUfsClockDxe` runs the vendor QMP v4 sequence in firmware and reports `pcs raw 1 ready 1 at 0 ms`; the host reads `HCS 0x1cf` with `utrlrdy`, `utmrrdy`, `uicrdy` set and no error, UIC `DME_LINKSTARTUP` returns `IS 0x0`, and both request lists are installed |
 | First UFS command | blocked: the first doorbell's descriptor fetch wedges the interconnect (`0x05C6/0x900E`). The layer upstream has and this port does not is the `ufs-ddr` interconnect vote (`icc_set_bw`) in `ufs_qcom_icc_init()` |
-| BSD init and root | the old-fw kernel reaches `bsd_init` and `mountroot`; `IOFindBSDRoot` waits for the root device, which is the blocked UFS command above. The source-built upstream kernel has not yet been observed past the boot image |
+| BSD init and root | the old-fw kernel reaches `bsd_init` and `mountroot`; `IOFindBSDRoot` waits for the root device, which is the blocked UFS command above. The 2026-12-19 build's xnu entry launches the source-built kernel and prints XNU log output; the furthest stage awaits the captured screen photo |
 | Display, touch, GPU, Wi-Fi | not started; the defconfig keeps those drivers off |
 
 Directions already ruled out on hardware, with the images that show it, are
@@ -106,12 +106,12 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-k
   7.3 MiB packed); `UniXNURamDiskDxe` publishes it from
   `/chosen/linux,initrd-start`, whose FDT address the firmware SEC passes on in
   an entry-argument HOB. The payload is no longer embedded in the FD.
-- **Boot image:** the format-2 image with the handset live DTB as the firmware
-  FDT reaches the UniXNU menu and lists the xnu entry (`v-olddtb.img`); the same
-  image with the minimal format-2 DTB returns to fastboot (see
-  `docs/bring-up.md`). The earlier "image destroyed" runs were superseded by the
-  live-DTB image; the 2026-12-14 conclusion that the DTB content was not the
-  trigger was wrong.
+- **Boot image:** the 2026-12-19 build (`boot.img` sha256 `f42cf528...`, kernel
+  `2d093b3c...`) with the handset live DTB as the firmware FDT reaches the UniXNU
+  menu; its xnu entry launches the source-built kernel and XNU log output appears
+  on the panel. The same source image with the minimal format-2 DTB returns to
+  fastboot; the Mu-Silicium kebab tree also returns to fastboot (see
+  `docs/bring-up.md`).
 - Outputs land under `out/kebab/<profile>/<config>/` of the UniXNU checkout:
   `boot/boot.img`, `payload/payload.img`, `kernel/kernel.macho` and
   `package.manifest.json`.
