@@ -81,8 +81,9 @@ roots = [
   "com.apple.security.AppleImage4",
 ]
 
-# Board device tree. dts/kebab.dts is the tree this unit runs: it keeps the
-# splash reservation ABL needs and the controller nodes the firmware relies on.
+# Board device tree for the ADT. dts/kebab.dts is the format-2 hardware tree
+# (SoC DTSI + board) that the common ADT generator turns into the payload ADT.
+# The boot image's firmware FDT is a separate input: see [bootimg].
 [device_tree]
 source = "device:dts/kebab.dts"
 include_dirs = ["soc:dts"]
@@ -138,7 +139,7 @@ volume = "KEBABESP"
 size_mib = 64
 loader = "firmware"
 title = "OnePlus 8T (kebab)"
-dram_size = "0xC0000000"   # one 3 GiB DRAM window at 0xC0000000
+dram_size = "0xC0000000"   # one contiguous 3 GiB DRAM window at 0x80000000
 panic_screen = false
 # No entry probe: this is the baseline boot image.
 kernel_args = [
@@ -155,13 +156,15 @@ kernel_args = [
 # OnePlus ABL on kebab: header v2 / 4096-byte pages. "fastboot boot" is refused by
 # ABL for unsigned images, so the image is flashed to boot_a.
 #
-# The dtb passed to mkbootimg MUST be the phone's own live device tree: the one
-# shipped in Mu-Silicium has no cont_splash_region@9c000000 and ABL then refuses
-# to hand the framebuffer over, which shows up as a black screen.
+# The boot image's firmware FDT must be the phone's own live device tree. The
+# firmware preflight copies .cache/firmware/live.dtb (proprietary-files.txt,
+# sha256 8ba6ed34...) to the path below. The Mu-Silicium kebab tree has the
+# splash node but a boot image built with it still returns to fastboot, so it
+# is not used. The format-2 dts/kebab.dts stays the ADT tree and is not appended.
 [bootimg]
-# Relative to the build tree (out/<device>/<profile>/<config>/tree); the kernel
-# preflight compiles dts/kebab.dts there as device-tree/hardware.dtb.
-dtb = "../device-tree/hardware.dtb"
+# Relative to the build tree (out/<device>/<profile>/<config>/tree). The firmware
+# preflight writes this file from the live device tree before bootimg packs.
+dtb = "../device-tree/firmware.dtb"
 
 [bootimg.image]
 header_version = 2

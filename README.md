@@ -23,15 +23,15 @@ One branch builds the iPadOS 17 profile; `--os 17` picks it.
 | `docs/patches/` | Firmware and framework patches; `xnu-history/` keeps the earlier bring-up patch series |
 | `unixnu.lock` | Source pins written by `unixnu fetch` |
 
-## Status (2026-12-14)
+## Status (2026-12-19)
 
 Tested on a KB2000 (12+256, unlocked). Hardware observations are in
 `porting.toml`, the device record page and `docs/bring-up.md`.
 
 | Area | State |
 | --- | --- |
-| Firmware, boot menu, payload volume, DarwinBoot | verified on hardware; the boot image carries the board DTS (SoC DTSI + board), which keeps the splash reservation ABL needs |
-| Kernel build | `scripts/package.sh` builds it; the `package` workflow runs the same command on a macOS runner |
+| Firmware, boot menu, payload volume, DarwinBoot | verified on hardware; the boot image carries the handset live device tree as its firmware FDT (staged by the firmware preflight from `.cache/firmware/live.dtb`), while the format-2 board DTS feeds the ADT only |
+| Kernel build | `scripts/package.sh` builds it with upstream UniXNU `d85c45e8`; the `package` workflow runs the same command on a macOS runner and needs the proprietary inputs under `.cache/firmware` |
 | UFS PHY, link and host | up: `KebabUfsClockDxe` runs the vendor QMP v4 sequence in firmware and reports `pcs raw 1 ready 1 at 0 ms`; the host reads `HCS 0x1cf` with `utrlrdy`, `utmrrdy`, `uicrdy` set and no error, UIC `DME_LINKSTARTUP` returns `IS 0x0`, and both request lists are installed |
 | First UFS command | blocked: the first doorbell's descriptor fetch wedges the interconnect (`0x05C6/0x900E`). The layer upstream has and this port does not is the `ufs-ddr` interconnect vote (`icc_set_bw`) in `ufs_qcom_icc_init()` |
 | BSD init and root | `bsd_init` is reached and the boot continues to `mountroot`; `IOFindBSDRoot` waits for the root device, which is the blocked UFS command above |
@@ -50,6 +50,12 @@ compiled tree, the OS profile's Apple identity tables and the board's `[adt]`
 tables; the board's `[payload.adt]` supplies the platform seed inputs and the
 DarwinBoot window. The kernel reads the UFS host from `/arm-io/ufshc` (the
 `10063-kebab-adt-ufshc.patch` follow-up patch) and the GIC from `/arm-io/gic`.
+
+The boot image's firmware FDT is a separate input: the handset's live device
+tree (787,882 bytes, sha256 `8ba6ed34...`). `scripts/kebab-firmware-preflight.py`
+checks `.cache/firmware/live.dtb` and copies it to `device-tree/firmware.dtb`,
+which `[bootimg] dtb` names. The minimal format-2 tree and the Mu-Silicium kebab
+tree both return to fastboot as the boot image FDT; neither is used there.
 
 ## Development record
 
@@ -82,24 +88,30 @@ package, payload, firmware, boot image and the manifest.
 UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-kebab
 ```
 
+- The firmware preflight needs the handset's live device tree in the ignored
+  proprietary cache: `adb pull /sys/firmware/fdt .cache/firmware/live.dtb`.
+  The build tree links `.cache/firmware` to the device repository's cache, and
+  the preflight checks the SHA-256 listed in `proprietary-files.txt`. Without
+  it the build stops before the boot image is packed.
 - The seed is the platform seed of the device, eight hex digits. It is baked
   into the images and stored in no repository; CI reads it from the
   `UNIXNU_UNIQUE_CHIP_ID` secret.
 - Firmware inputs that are not in any repository are listed in
   [`proprietary-files.txt`](proprietary-files.txt): the handset's live device
-  tree (the source of the DTS values), the IPSW members the OS profile pins, and
-  the `xbl`-extracted UEFI drivers the platform package references.
+  tree (the boot image firmware FDT and source of the DTS values, kept at
+  `.cache/firmware/live.dtb`), the IPSW members the OS profile pins, and the
+  `xbl`-extracted UEFI drivers the platform package references.
 - The firmware volume is the 3 MiB FVMAIN only. The payload FAT image travels in
   the boot image as its Android ramdisk (`ramdisk_compression = "uefi-chunks"`,
   7.3 MiB packed); `UniXNURamDiskDxe` publishes it from
   `/chosen/linux,initrd-start`, whose FDT address the firmware SEC passes on in
   an entry-argument HOB. The payload is no longer embedded in the FD.
-- **Under test:** the format 2 boot image is currently rejected by the OnePlus
-  8T ABL before the kernel runs ("The current image(boot/recovery) have been
-  destroyed and can not boot"). The rejection is not caused by the DTB (the full
-  vendor DTB fails the same way) nor by the raw 64 MiB ramdisk size (the packed
-  7.3 MiB ramdisk fails too); the last booting images had no Android ramdisk.
-  The ABL trigger is still being isolated.
+- **Boot image:** the format-2 image with the handset live DTB as the firmware
+  FDT reaches the UniXNU menu and lists the xnu entry (`v-olddtb.img`); the same
+  image with the minimal format-2 DTB returns to fastboot (see
+  `docs/bring-up.md`). The earlier "image destroyed" runs were superseded by the
+  live-DTB image; the 2026-12-14 conclusion that the DTB content was not the
+  trigger was wrong.
 - Outputs land under `out/kebab/<profile>/<config>/` of the UniXNU checkout:
   `boot/boot.img`, `payload/payload.img`, `kernel/kernel.macho` and
   `package.manifest.json`.
@@ -113,12 +125,14 @@ everything and finishes in a few minutes. The repository carries the official
 `UNIXNU_UNIQUE_CHIP_ID` secret) and the official `Porting record` check, which
 runs on push and pull request.
 
-The build checkout is upstream UniXNU `main` (`46e73313`) with the components it
-pins. Two patches in [`docs/patches/`](docs/patches/) are applied on top:
-`darwinboot-kebab.patch`, applied by the firmware preflight to the DarwinBoot
-component, and `unixnu-bootimg-dtb.patch`, applied by hand to the UniXNU
-checkout because upstream main only appends the device tree to the kernel while
-the OnePlus 8T ABL requires the header dtb field.
+The build checkout is upstream UniXNU `main` (`d85c45e8`, synced 2026-12-19) with
+the components it pins; `uefi-kebab` is `fe6fb2bf` (Mu-Silicium upstream main
+`01ab3b32` merged). `scripts/package.sh` is the upstream `templates/package.sh`
+unchanged. Two patches in [`docs/patches/`](docs/patches/) are applied on top:
+`darwinboot-kebab.patch`, rebased to DarwinBoot `f4fda81` and applied by the
+firmware preflight to the component, and `unixnu-bootimg-dtb.patch`, applied by
+hand to the UniXNU checkout because upstream main only appends the device tree
+to the kernel while the OnePlus 8T ABL requires the header dtb field.
 See the [packaging script](https://unixnu.com/porting/packaging) page for the
 fixed steps and the `board.toml` keys.
 
@@ -127,10 +141,11 @@ fixed steps and the `board.toml` keys.
 Two details decide whether the panel shows anything, and both are expensive to
 rediscover:
 
-1. **The boot image tree must keep `cont_splash_region@9c000000`.** ABL logs
-   `ERROR: Could not get splash memory region node` when it is absent and never
-   hands the framebuffer over: the panel stays on the stock boot logo. The board
-   DTS carries it.
+1. **The boot image's firmware FDT must be the handset's live device tree.** It
+   keeps `cont_splash_region@9c000000` and its alias `cont_splash_memory`; ABL
+   logs `ERROR: Could not get splash memory region node` without them and never
+   hands the framebuffer over. The format-2 board DTS carries the splash node
+   for the ADT, but it is not a firmware tree.
 2. **Header v2, 4096-byte pages**, kernel = BootShim + `SILICIUM_UEFI.fd`,
    `kernel_offset 0x8000`, `tags_offset 0x100`, `dtb_offset 0x1f00000`; the
    payload is the Android ramdisk.

@@ -12,7 +12,7 @@ The authoritative summary of where the port stands is
 [`porting.toml`](../porting.toml), and the repository overview is
 [`README.md`](../README.md).
 
-## Current state (2026-12-14)
+## Current state (2026-12-19)
 
 The hardware tree and the ADT moved to the format 2 model: `dts/kebab.dts` now
 includes the shared `UniXNU-sm8250-common/dts/sm8250.dtsi` (CPUs, PSCI, GICv3,
@@ -24,16 +24,23 @@ the board `[adt]` tables. The kernel reads the UFS host from `/arm-io/ufshc`
 and the payload is the boot image's Android ramdisk, published by
 UniXNURamDiskDxe through the SEC entry-argument HOB.
 
-**Hardware test (2026-12-14 late).** The format 2 boot image is rejected by the
-ABL before the kernel runs: "The current image(boot/recovery) have been
-destroyed and can not boot." Variants tried: raw 64 MiB ramdisk at 0x01000000
-and at 0x02000000; the packed `uefi-chunks` ramdisk (7.65 MiB) at 0x01000000
-with the DTB at 0x01f00000; the same with the vendor `qcom,msm-id`/`qcom,board-id`
-and `oplus` ids in the DTB; and the same with the full vendor DTB, which also
-fails. Every image that booted before had no Android ramdisk (the payload was
-embedded in the FD), so the next test builds the new kernel with `--ramdisk none`
-to separate the ramdisk from the kernel/DTB. The working fallback is
-`unixnu-8t/out/noBootLog247-S-boot.img`.
+The build environment is upstream UniXNU `main` `d85c45e8` (2026-12-19 sync) with
+the components it pins; the firmware fork is `uefi-kebab` `fe6fb2bf` (Mu-Silicium
+upstream `01ab3b32` merged).
+
+**Boot image (2026-12-18/19).** The format 2 boot image's firmware FDT must be
+the handset's live device tree, not the compiled format-2 hardware tree: the
+firmware preflight copies `.cache/firmware/live.dtb` (787,882 B, sha256
+`8ba6ed34...`) to `device-tree/firmware.dtb`. With that tree, the new kernel +
+3 MiB FD + uefi-chunks ramdisk image (`v-olddtb.img`, sha256 `65d43b4e...`)
+reaches the UniXNU menu and lists the xnu entry. The same build with the
+1,837-byte format-2 `hardware.dtb` (`format2-boot.img`, sha256 `da0cf4d7...`)
+returns to fastboot; the Mu-Silicium `Resources/DTBs/kebab.dtb` tree (912,906 B,
+sha256 `1ec75ba9...`) also returns to fastboot. The old-fw images
+`noBootLog251-A-boot.img` and `noBootLog247-S-boot.img` boot when flashed
+directly. The earlier 2026-12-14 rejection runs and the 2026-12-18 baseline
+failure on 247-S after `set_active` were superseded by these direct-flash
+results.
 
 ### State before that (2026-12-13)
 
@@ -76,6 +83,7 @@ commands (248-A..250-A), DMA-window placement (246-A), SMMU stream detach
 - 2026-12-13 — the PHY locks and the link comes up (from firmware)
 - 2026-12-13 evening — DME is not available, and the data path is the only gate
 - 2026-12-13 late — what upstream does, and the one gap that is left
+ - 2026-12-18/19 — boot image firmware FDT and upstream sync
 
 ---
 
@@ -2956,3 +2964,36 @@ project has already located but not called: `KebabRpmhProbeDxe` prints
 `status 0 / iface 0xb2f9b0d8` and the vtable RVAs `0xd5a4 0xd5bc 0xd5f8 0xd634 0xd678
 0xd6bc 0xd700`, and the vendor kernel's `icc-rpmh`/`bcm-voter` data holds the BCM node ids
 for `MASTER_UFS_MEM -> SLAVE_EBI_CH0`.  That is the next piece of work.
+
+---
+
+## 2026-12-18/19 — boot image firmware FDT, upstream sync
+
+The format-2 boot image is accepted when the boot image's firmware FDT is the
+handset's own live device tree (787,882 B, sha256 8ba6ed34...). These tests ran
+with the build tree at UniXNU 46e73313; `v-olddtb.img` was built from the same
+kernel and payload as `format2-boot.img`, with the live tree as the boot image DTB.
+
+| image | kernel / ramdisk / boot DTB | result |
+| --- | --- | --- |
+| `noBootLog251-A-boot.img` (sha256 bead2a54...) | old-fw kernel + 73 MiB FD, embedded payload, no ramdisk, live DTB | UniXNU menu |
+| `noBootLog247-S-boot.img` (sha256 61eca754...) | as 251-A without the SMMU bypass | UniXNU menu when flashed directly; an earlier run on 2026-12-18 after `set_active a` failed and was not reproduced |
+| `v-olddtb.img` (sha256 65d43b4e...) | new kernel 2d093b3c, 3 MiB FD, uefi-chunks ramdisk 7,648,240 B, live DTB (787,882 B) | UniXNU menu with the xnu entry |
+| `format2-boot.img` (sha256 da0cf4d7...) | same new kernel/FD/ramdisk, format-2 hardware.dtb (1,837 B) | returns to fastboot, no menu (clean slot, 2026-12-19 08:38) |
+| image with `Mu-Silicium/Resources/DTBs/kebab.dtb` (sha256 1ec75ba9...) | same new kernel/FD/ramdisk, Mu-Silicium firmware tree (912,906 B) | returns to fastboot (2026-12-19 08:48) |
+
+The `slot-unbootable` flag is set after an ABL rejection and `fastboot set_active a`
+clears it; the stock ColorOS 14.0.0.602 `boot_a` image from the 9008 package
+(`stock-boot.img`, sha256 CB4E546F...) booted to its recovery on 2026-12-18. No
+partition other than `boot_a` was written in these tests.
+
+On 2026-12-19 the UniXNU fork was fast-forwarded to upstream `d85c45e8`, the
+`uefi-kebab` fork merged Mu-Silicium upstream `01ab3b32` (fork `fe6fb2bf`), and the
+framework submodules moved to the synced pins. `scripts/package.sh` was replaced
+by the upstream `templates/package.sh` verbatim, the workflow pins moved to the
+two synced commits, and `docs/patches/darwinboot-kebab.patch` was rebased to
+DarwinBoot `f4fda81` (upstream now retries `GetMap` 16 times; the DRAM-base
+`AllocateWindow` preference and the 16 `ExitBootServices` retries remain). The
+boot image firmware FDT is now staged by the firmware preflight from
+`.cache/firmware/live.dtb` into `device-tree/firmware.dtb`; the format-2
+`dts/kebab.dts` feeds only the common ADT generator.

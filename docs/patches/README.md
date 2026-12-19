@@ -7,7 +7,7 @@ repository.
 
 | Patch | Applies to | Purpose |
 | --- | --- | --- |
-| `darwinboot-kebab.patch` | `drivers/DarwinBoot` (UniXNU component, pinned at `59fcf5d` by upstream main) | kebab load-address fix: prefer the base of DRAM, skip memory below `0x40000000` and retry `ExitBootServices` 16 times. The generic lowest fit lands at `0x7D000` and the kernel faults during relocation. Applied (idempotently) by `scripts/kebab-firmware-preflight.py` before the firmware build |
+| `darwinboot-kebab.patch` | `drivers/DarwinBoot` (UniXNU component, pinned at `f4fda81` by upstream main) | kebab load-address fix: `AllocateWindow` prefers the base of DRAM and skips memory below `0x40000000`, and `ExitBootServices` retries 16 times. The generic lowest fit lands at `0x7D000` and the kernel faults during relocation. Upstream now retries `GetMap` 16 times and offers the memory-window floor for macOS 27 profiles; the iPadOS 17 profile has no excluded-range window, so the kebab patch stays. Applied (idempotently) by `scripts/kebab-firmware-preflight.py` before the firmware build |
 | `mu-basecore-kebab.patch` | the `{edk2}` (Mu_Basecore) feed checkout | kebab boot fixes in the DXE core: the ExitBootServices notification guard (`Event.c`), the EBS checkpoint marks (`DxeMain.c`), `LockCapsuleInterface` returning early because that handler hangs here (`CapsuleService.c`), and `RamDisk.asl` dropped from the RamDiskDxe INF because `iasl` is unavailable. Applied by `board.toml` `[firmware] patches` from `Resources/MuPatches/mu-basecore-kebab.patch` in `uefi-kebab`, and reverted after the build |
 | `unixnu-bootimg-dtb.patch` | `scripts/unixnu/bootimg.py` in the UniXNU checkout | passes `--dtb` for header version 2 images: the OnePlus 8T ABL rejects an image whose dtb field is empty ("DTB image must not be empty"). Upstream main only appends the tree to the kernel, so this one is applied by hand to the build checkout |
 | `mu-silicium-kebab.patch` | Mu-Silicium | **historical**: the first kebab platform changes (2026-10-30 base), superseded by `uefi-kebab`; kept only for the record |
@@ -35,6 +35,14 @@ The kebab platform package is published as
 Mu-Silicium fork. The fork's recent commits are the kebab platform package, the
 UFS PHY bring-up, the SEC entry-argument HOB for the initrd handoff, and the
 Mu_Basecore patch in `Resources/MuPatches/mu-basecore-kebab.patch`.
+
+The boot image's firmware FDT is the phone's own live device tree, not
+`dts/kebab.dts`: the format-2 board DTS feeds only the common ADT generator. The
+firmware preflight checks `.cache/firmware/live.dtb` against the SHA-256 in
+`proprietary-files.txt` and copies it to `device-tree/firmware.dtb`, which
+`board.toml` names in `[bootimg] dtb`. The Mu-Silicium `Resources/DTBs/kebab.dtb`
+tree was tested as the boot image DTB and the image returned to fastboot, so it
+is not used.
 
 ## `mu-basecore-kebab.patch`
 

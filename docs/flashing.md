@@ -7,7 +7,7 @@ print `2fec8ba6`). The bootloader is unlocked (`verifiedbootstate=orange`).
 
 | Image | Partition | Notes |
 | --- | --- | --- |
-| `boot.img` (BootShim + 3 MiB firmware volume + payload ramdisk) | `boot_a` | `fastboot boot` is refused by ABL for unsigned images; `boot_a` is 96 MiB (`0x6000000`), which the ~74 MiB image fits |
+| `boot.img` (BootShim + 3 MiB firmware volume + firmware FDT + payload ramdisk) | `boot_a` | `fastboot boot` is refused by ABL for unsigned images; `boot_a` is 96 MiB (`0x6000000`), which the ~10 MiB image fits |
 | payload FAT image | the boot image Android ramdisk | published by `UniXNURamDiskDxe` from `/chosen/linux,initrd-start`; no partition is used |
 | `userdata` image | `userdata` | destroys Android data, do it last |
 
@@ -31,6 +31,11 @@ Get-FileHash unixnu-8t\out\<name>-boot.img -Algorithm SHA256
 ```
 
 ## Flash
+
+The firmware preflight builds the boot image's firmware FDT from the handset's
+live device tree in the proprietary cache (`.cache/firmware/live.dtb`, sha256
+`8ba6ed34...`; see `proprietary-files.txt`). Without it the firmware preflight
+stops and names the missing file.
 
 ```sh
 fastboot flash boot_a out/kebab/ipados-17.7.11-21H461/kebab/boot/boot.img

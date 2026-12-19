@@ -1,17 +1,8 @@
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index 0d76d14..ddec139 100644
+index 599bfca..f879864 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -452,7 +452,7 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
-   UINT32     Version;
-   UINTN      Attempt;
- 
--  for (Attempt = 0; Attempt < 3; Attempt++) {
-+  for (Attempt = 0; Attempt < 16; Attempt++) {
-     *Size = *Capacity;
-     Status = gBS->GetMemoryMap (Size, *Map, Key, Stride, &Version);
-     if (Status != EFI_BUFFER_TOO_SMALL) { return Status; }
-@@ -564,9 +564,30 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
+@@ -584,9 +584,30 @@ AllocateWindow (KERNEL *Kernel, UINT64 WindowSize, EFI_PHYSICAL_ADDRESS *Address
    Status = GetMap (&Map, &Capacity, &Size, &Key, &Stride);
    if (EFI_ERROR (Status)) { if (Map != NULL) { FreePool (Map); } return Status; }
    Status = EFI_OUT_OF_RESOURCES;
@@ -42,8 +33,8 @@ index 0d76d14..ddec139 100644
      End = RunEnd (Map, Size, Stride, Descriptor->PhysicalStart,
                    Descriptor->PhysicalStart + EFI_PAGES_TO_SIZE (Descriptor->NumberOfPages));
      RunBytes = End - Descriptor->PhysicalStart;
-@@ -1374,7 +1395,7 @@ Boot (
-           READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
+@@ -1404,7 +1425,7 @@ Boot (
+   }
    DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
    DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green square in the bottom-right\ncorner marks the loader handoff before the kernel branch.\n"));
 -  for (Attempt = 0; Attempt < 3; Attempt++) {
