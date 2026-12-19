@@ -42,6 +42,13 @@ directly. The earlier 2026-12-14 rejection runs and the 2026-12-18 baseline
 failure on 247-S after `set_active` were superseded by these direct-flash
 results.
 
+**XNU (2026-12-19).** Selecting xnu on the 2026-12-19 build starts the
+source-built kernel (`2d093b3c...`) with the format-2 ADT. It reaches `bsd_init`
+and `vfs_mountroot` and then loops on the UFS root (`KEBAB UFS: root
+unavailable: 22`, `bdswp: open failed 19 for dev 0x6000000`, `cannot mount root,
+error = 19`); no panic is visible. The missing `ufs-ddr` interconnect vote
+remains the next gate.
+
 ### State before that (2026-12-13)
 
 The PHY, the link and the host controller work: the firmware runs the vendor
@@ -3011,5 +3018,30 @@ the synced framework. The image was flashed to `boot_a` on the KB2000 on
 
 The 2026-12-19 built image (`boot.img` sha256 `f42cf528...`) reached the UniXNU
 menu on the KB2000. The xnu entry started the source-built kernel (`2d093b3c...`)
-and XNU log output appeared on the panel; the furthest stage is being recorded
-from the captured screen photo.
+with the format-2 ADT; the photo below records the reached stage.
+
+### 2026-12-19 XNU launch from the xnu entry
+
+Selecting xnu on the 2026-12-19 build (`boot.img` sha256 `f42cf528...`,
+`kernel.macho` `2d093b3c...`, format-2 ADT) starts the kernel. The panel reaches
+`bsd_init` and `vfs_mountroot`, then repeats:
+
+    KEBAB UFS: root unavailable: 22; continuing without it
+    KEBAB: mark113
+    setconf: IOFindBSDRoot returned an error: setting rootdevice to 'sda'.
+    KEBAB: setconf returned
+    KEBAB: mark75
+    KEBAB: mark116
+    KEBAB: vfs_mountroot enter rootdev 0x6000000
+    bdswp: open failed 19 for dev 0x6000000
+    vfs_mountroot: can't setup bdevp
+    KEBAB: bdevp failed 19
+    KEBAB: vfs_mountroot -> 19
+    cannot mount root, error = 19
+    KEBAB: setconf enter
+
+The UFS probe reports `HCS 0x1cf` and `root unavailable: 22`; the old-fw kernel
+logs reported `root unavailable: 5`. No panic is visible; the loop repeats.
+Screenshot `17976430116617942085363396796414.jpg`, sha256
+`651f78c354839f919c3818156fe1da6f7438208f12c31134917ca540399fc16e`, captured
+2026-12-19 09:17. The missing `ufs-ddr` interconnect vote remains the next gate.

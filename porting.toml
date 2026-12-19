@@ -4,7 +4,7 @@ schema_version = 1
 name = "kebab"
 soc = "SM8250"
 os_profile = "ipados-17.7.11-21H461"
-summary = "OnePlus 8T (KB2000). Firmware, boot menu, payload and DarwinBoot are verified on hardware. The format-2 boot image (new kernel + 3 MiB FD + uefi-chunks ramdisk) reaches the UniXNU menu and lists the xnu entry when the handset live device tree is the boot image firmware FDT; the minimal format-2 tree and the Mu-Silicium kebab tree both return to fastboot. The 2026-12-19 build xnu entry launches the source-built upstream kernel (2d093b3c) and prints XNU log output on the panel; the furthest stage awaits the captured screen photo. The old-fw kernel boots through bsd_init to mountroot. The hardware tree follows format 2: dts/kebab.dts includes the shared SM8250 DTSI and the common ADT generator builds the ADT; the payload travels as the boot image Android ramdisk (UniXNURamDiskDxe with the SEC entry-argument HOB). UFS: the PHY locks and the link is up (KebabUfsClockDxe reports pcs raw 1 ready 1 at 0 ms), the host is ready (HCS 0x1cf, err 0), UIC link startup is clean and both request lists are installed; the first doorbell descriptor fetch still wedges the interconnect (0x05C6/0x900E). The remaining layer is the ufs-ddr interconnect vote (icc_set_bw) that upstream casts through RPMh. Display, touch, GPU and Wi-Fi are not started."
+summary = "OnePlus 8T (KB2000). Firmware, boot menu, payload and DarwinBoot are verified on hardware. The format-2 boot image (new kernel + 3 MiB FD + uefi-chunks ramdisk) reaches the UniXNU menu and lists the xnu entry when the handset live device tree is the boot image firmware FDT; the minimal format-2 tree and the Mu-Silicium kebab tree both return to fastboot. The 2026-12-19 build xnu entry launches the source-built upstream kernel (2d093b3c) with the format-2 ADT; the kernel reaches bsd_init and vfs_mountroot and loops on the UFS root (KEBAB UFS: root unavailable: 22; bdswp open failed 19; cannot mount root, error = 19). The old-fw kernel boots through bsd_init to mountroot. The hardware tree follows format 2: dts/kebab.dts includes the shared SM8250 DTSI and the common ADT generator builds the ADT; the payload travels as the boot image Android ramdisk (UniXNURamDiskDxe with the SEC entry-argument HOB). UFS: the PHY locks and the link is up (KebabUfsClockDxe reports pcs raw 1 ready 1 at 0 ms), the host is ready (HCS 0x1cf, err 0), UIC link startup is clean and both request lists are installed; the first doorbell descriptor fetch still wedges the interconnect (0x05C6/0x900E). The remaining layer is the ufs-ddr interconnect vote (icc_set_bw) that upstream casts through RPMh. Display, touch, GPU and Wi-Fi are not started."
 
 [[area]]
 id = "configuration"
@@ -36,11 +36,11 @@ findings = [
   "The shared ADT generator gained platform_node() for nested [adt.*] nodes and reads unixnu,cluster-type (E or P) from a cpu node, so kebab's 1+3+4 clusters can be described without a device-side patch.",
   "The ADT generator emits a plain phandle property, while IOKit registers and looks up AAPL,phandle. Until the generator maps one to the other, no device tree node is reachable by phandle inside XNU.",
   "The board device_tree (dts/kebab.dts + sm8250.dtsi) is the ADT source only; [bootimg] dtb names the separate firmware FDT ../device-tree/firmware.dtb, which the firmware preflight copies from the handset live tree at .cache/firmware/live.dtb after the SHA-256 check (proprietary-files.txt; .cache/ is ignored and the build tree links it).",
-  "2026-12-19 device test: the 2026-12-19 build boot.img (sha f42cf528...) with the handset live firmware FDT reaches the UniXNU menu on the KB2000 and its xnu entry launches the source-built kernel (2d093b3c) with XNU log output; the furthest stage awaits the screen photo."
+  "2026-12-19 device test: the 2026-12-19 build boot.img (sha f42cf528...) with the handset live firmware FDT reaches the UniXNU menu on the KB2000 and its xnu entry launches the source-built kernel (2d093b3c) with XNU log output; the kernel reaches bsd_init and vfs_mountroot and loops on the UFS root (KEBAB UFS: root unavailable: 22; bdswp: open failed 19 for dev 0x6000000; vfs_mountroot: can't setup bdevp; cannot mount root, error = 19); no panic is visible. Screenshot sha256 651f78c3...."
 ]
 completion = ["Every source pin resolves and the selected components have records; unixnu status reports the intended overrides."]
-limits = ["The device-side record covers the hardware-verified boot/menu path and the older kernel measurements; the 2026-12-19 build xnu entry launches the source-built kernel and prints XNU log output, with the furthest stage awaiting the screen photo."]
-next_action = ["Read the captured XNU screen photo and record how far the kernel reaches; keep the handset live DTB in .cache/firmware/live.dtb for every boot image build."]
+limits = ["The device-side record covers the hardware-verified boot/menu path and the older kernel measurements; the 2026-12-19 build xnu entry launches the source-built kernel and prints XNU log output, the kernel reaches bsd_init and vfs_mountroot and loops on the UFS root (root unavailable 22; bdswp open failed 19; cannot mount root error 19); no panic is visible."]
+next_action = ["Implement the ufs-ddr interconnect vote so the UFS root device becomes available, then re-test mountroot. Keep the handset live DTB in .cache/firmware/live.dtb for every boot image build."]
 [[area.evidence]]
 kind = "source"
 reference = "board.toml"
@@ -72,7 +72,7 @@ findings = [
   "The 2026-12-19 upstream sync moved DarwinBoot from 59fcf5d to f4fda813. Upstream now retries GetMap 16 times and provides /chosen/darwinboot-memory-floor with the excluded-range window for macOS 27 profiles; the iPadOS 17 profile has no excluded-range window, so docs/patches/darwinboot-kebab.patch stays and was rebased (DRAM-base AllocateWindow preference, 16 ExitBootServices retries).",
   "The firmware preflight now also stages the boot image firmware FDT: it checks .cache/firmware/live.dtb against the sha256 in proprietary-files.txt and copies it to device-tree/firmware.dtb (board [bootimg] dtb). The Mu-Silicium kebab tree returns to fastboot as the boot image DTB.",
   "2026-12-19 host build: the firmware step initialized the Mu-Silicium submodules at the synced pins, the rebased DarwinBoot patch applied, the preflight staged device-tree/firmware.dtb (sha 8ba6ed34...), and the EDK II build produced SILICIUM_UEFI.fd sha 35b0360f... (boot.json fd_sha256).",
-  "2026-12-19 device test: the firmware reaches the UniXNU menu with the staged live firmware FDT (sha 8ba6ed34...) and the xnu entry launches the kernel (2d093b3c); XNU log output appears on the panel. The furthest stage awaits the captured screen photo."
+  "2026-12-19 device test: the firmware reaches the UniXNU menu with the staged live firmware FDT (sha 8ba6ed34...) and the xnu entry launches the kernel (2d093b3c); XNU log output appears on the panel. The the kernel reaches bsd_init and vfs_mountroot and loops on the UFS root (KEBAB UFS: root unavailable: 22; bdswp: open failed 19 for dev 0x6000000; vfs_mountroot: can't setup bdevp; cannot mount root, error = 19); no panic is visible. Screenshot sha256 651f78c3...."
 ]
 completion = ["Firmware boots from boot_a, the menu is rendered on the panel, the keys navigate it and the log is readable."]
 limits = ["USB is not brought up in the firmware; the only log transport is the panel."]
@@ -94,7 +94,7 @@ kind = "device"
 reference = "docs/bring-up.md"
 command = "fastboot flash boot_a out/kebab/ipados-17.7.11-21H461/kebab/boot/boot.img; fastboot reboot"
 revision = "c161729e3340dc13790f8ad16160b56dd85d7622"
-result = "The firmware reached the UniXNU menu with the staged live firmware FDT (sha256 8ba6ed34...) and the xnu entry launched the kernel (2d093b3c...); XNU log output appeared on the panel. The furthest stage awaits the captured screen photo."
+result = "The firmware reached the UniXNU menu with the staged live firmware FDT (sha256 8ba6ed34...) and the xnu entry launched the kernel (2d093b3c...). The kernel reaches bsd_init and vfs_mountroot and loops on the UFS root (KEBAB UFS: root unavailable: 22; bdswp open failed 19; cannot mount root error 19); no panic is visible. Screenshot sha256 651f78c3...."
 
 [[area]]
 id = "cpu"
@@ -160,6 +160,7 @@ findings = [
   "XNU cannot write REG_UFS_CFG1 once the QSERDES PLL is reset (the store never retires) and cannot read phy+0x0d80 at all, so the kernel-side cold start is limited to the vendor sequence without the controller-side reset.",
   "UIC DME_GET and DME_SET cannot be used: from the firmware DXE they leave the engine unusable for the kernel, and from the kernel they panic. Only DME_LINKSTARTUP (0x16) completes.",
   "The gap against upstream is the interconnect vote: mainline `ufs_qcom_icc_init()` votes the maximum bandwidth on the `ufs-ddr` path before initialising the controller and device, and this port has no RPMh/ICC capability.",
+  "2026-12-19 device test: the source-built upstream kernel (2d093b3c) with the format-2 ADT enters bsd_init and vfs_mountroot; the panel log reports KEBAB UFS HCS 0x1cf and root unavailable: 22, then the mountroot loop shows bdswp: open failed 19 for dev 0x6000000, vfs_mountroot: can't setup bdevp and cannot mount root, error = 19. The UFS root remains unavailable; the ufs-ddr interconnect vote is still missing."
 ]
 completion = ["IOFindBSDRoot selects ufsroot0 and the root APFS volume mounts read-only from the userdata partition."]
 limits = ["The host, PHY and link are up, but no UFS command has completed: the first doorbell descriptor fetch wedges the interconnect. The remaining layer is the interconnect (NoC/BCM) bandwidth vote that upstream casts through RPMh; this port has no RPMh/ICC path yet."]
@@ -175,6 +176,12 @@ reference = "docs/bring-up.md"
 command = "flash the old-fw kernel with GIC/FB/bring-up and rd=ufsroot0"
 revision = "fab2f0f31aa13fa3a86579611c5df8b5e93c174a"
 result = "Early kernel log appears, but the last line is the btlog vm-tag warning and no bsd_init/IOFindBSDRoot/KEBAB UFS marker appears."
+[[area.evidence]]
+kind = "device"
+reference = "docs/bring-up.md"
+command = "fastboot flash boot_a out/kebab/ipados-17.7.11-21H461/kebab/boot/boot.img; fastboot reboot"
+revision = "c161729e3340dc13790f8ad16160b56dd85d7622"
+result = "The source-built kernel reaches bsd_init and vfs_mountroot; the panel logs KEBAB UFS HCS 0x1cf, root unavailable: 22, bdswp: open failed 19 for dev 0x6000000 and cannot mount root, error = 19; the UFS root loop repeats without a visible panic."
 
 [[area]]
 id = "display"
@@ -305,11 +312,11 @@ findings = [
   "The 2026-10-31 bring-up kernel is kernel-bsd9: sixteen patches on top of the source build - ret for PE_create_console, vcattach, vc_progress_initialize, PE_get_default, initialize_screen, kperf_init_early, vm_commpage_init, vm_commpage_text_init, OSKextLog, OSKextRemoveKextBootstrap, machine_lockdown, kernel_list_tests, kernel_do_post and PE_lockdown_iokit, mov x0,#0 over the OSKext::copyKexts call in loadSecurityExtensions, and a nop over the ml_set_interrupts_enabled(1) call in kernel_bootstrap_thread.",
   "The 2026-10-31 evening bring-up kernel is kernel-bsd11: kernel-bsd9 plus a ret for vm_set_restrictions and a mov x0,#0; ret for kernel_do_post, whose return value kernel_bootstrap_thread checks with cbnz before the Assert path at 0xfffffff007984414.",
   "2026-12-19 host build: scripts/package.sh --os 17 --uefi ../uefi-kebab with upstream UniXNU d85c45e8 (device commit c161729e...) and uefi-kebab fe6fb2bf completed: kernel.macho 2d093b3c... (46,956,544 B), payload.img 812bb10c... (67,108,864 B), boot.img f42cf528... (10,326,016 B; firmware FDT sha 8ba6ed34..., FD sha 35b0360f...). The manifest revisions list the synced component pins (ArmCpu 1e2da726, ArmDTPlatform e8bd8d5, DarwinBoot f4fda813, XnuPrelink 6f4a567b, framework d85c45e8).",
-  "2026-12-19 device test: the 2026-12-19 build boot.img (sha f42cf528...) on the KB2000 reaches the UniXNU menu; the xnu entry launches the source-built kernel (2d093b3c...) and XNU log output appears on the panel. The furthest stage awaits the captured screen photo."
+  "2026-12-19 device test: the 2026-12-19 build boot.img (sha f42cf528...) on the KB2000 reaches the UniXNU menu; the xnu entry launches the source-built kernel (2d093b3c...) and XNU log output appears on the panel. The the kernel reaches bsd_init and vfs_mountroot and loops on the UFS root (KEBAB UFS: root unavailable: 22; bdswp: open failed 19 for dev 0x6000000; vfs_mountroot: can't setup bdevp; cannot mount root, error = 19); no panic is visible. Screenshot sha256 651f78c3...."
 ]
 completion = ["The boot image loads, the menu appears and the kernel is entered."]
-limits = ["The format-2 boot image reaches the UniXNU menu with the handset live device tree as the boot image firmware FDT. The 2026-12-19 build xnu entry launches the source-built kernel (2d093b3c) and XNU log output appears on the panel, with the furthest stage awaiting the screen photo, and the UFS data path remains blocked by the missing ufs-ddr interconnect vote. The manual package workflow needs the proprietary live.dtb in .cache/firmware; it is not in the repository."]
-next_action = ["Validate the source-built kernel and format-2 ADT from the xnu entry and record the result; then implement the ufs-ddr interconnect vote."]
+limits = ["The format-2 boot image reaches the UniXNU menu with the handset live device tree as the boot image firmware FDT. The 2026-12-19 build xnu entry launches the source-built kernel (2d093b3c) with the format-2 ADT; the kernel reaches bsd_init and vfs_mountroot and loops on the UFS root (KEBAB UFS: root unavailable: 22; bdswp open failed 19; cannot mount root error 19), consistent with the missing ufs-ddr interconnect vote. The manual package workflow needs the proprietary live.dtb in .cache/firmware; it is not in the repository."]
+next_action = ["Implement the ufs-ddr interconnect vote so the UFS root device becomes available, then re-test mountroot."]
 [[area.evidence]]
 kind = "device"
 reference = "docs/bring-up.md"
@@ -331,7 +338,7 @@ kind = "device"
 reference = "docs/bring-up.md"
 command = "fastboot flash boot_a out/kebab/ipados-17.7.11-21H461/kebab/boot/boot.img; fastboot reboot"
 revision = "c161729e3340dc13790f8ad16160b56dd85d7622"
-result = "The KB2000 booted the 2026-12-19 build (boot.img sha256 f42cf528..., kernel 2d093b3c...) to the UniXNU menu; selecting the xnu entry started the kernel and XNU log output appeared on the panel. The furthest stage awaits the captured screen photo."
+result = "The KB2000 booted the 2026-12-19 build (boot.img sha256 f42cf528..., kernel 2d093b3c...) to the UniXNU menu; selecting the xnu entry started the kernel with the format-2 ADT. The kernel reaches bsd_init and vfs_mountroot and loops on the UFS root: KEBAB UFS: root unavailable: 22, bdswp: open failed 19 for dev 0x6000000, vfs_mountroot: can't setup bdevp, cannot mount root, error = 19. No panic is visible. Screenshot sha256 651f78c3...."
 
 [[area]]
 id = "diagnostics"
