@@ -1,2 +1,3 @@
 device:patches/xnu/10063-kebab-bringup.patch
 device:patches/xnu/10063-kebab-adt-ufshc.patch
+device:patches/xnu/10063-kebab-ufs-normal.patch

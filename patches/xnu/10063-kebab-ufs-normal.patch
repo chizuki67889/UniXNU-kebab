@@ -1,0 +1,94 @@
+--- a/bsd/dev/kebab_ufs.c
++++ b/bsd/dev/kebab_ufs.c
+@@ -183,6 +183,7 @@
+ static int kebab_233a;
+ static int kebab_234a;
+ static int kebab_237a;
++static int kebab_utmrl;      /* 0 = do not program the task-management list base */
+ static int kebab_238a;      /* 238-A: skip the serdes ready read */      /* 237-A: skip the post-calibration CFG1 clear */      /* 234-A: issue UIC DME_LINKSTARTUP before ringing */
+ 
+ static int firmware_win;   /* DMA window reserved by firmware (device mapping) */      /* 233-A: use the firmware-reserved low DMA window */      /* 232-B: valid UTRD, invalid UPIU type */      /* 232-A: stop the UTRL list before ringing */      /* 231-S: ring exactly one TUR after all checks pass */                 /* 1 = snapshot only, never ring */
+@@ -467,7 +468,6 @@
+ 			return EIO;
+ 		}
+ 		printf("KEBAB UFS: MARK_225_MODE %d DW0 0x%08x\n", kebab_225_mode, utrd->dw0);
+-		mode = 0;               /* keep the 224 branches below out of the way */
+ 		kebab_224_have = TRUE;  /* reuse the path that does not call the dump */
+ 	} else if (!kebab_224_have) {
+ 		printf("KEBAB UFS: MARK_224_DEFAULT no kebab224mode, dump only\n");
+@@ -1300,17 +1300,22 @@
+ 	printf("KEBAB UFS: lists stopped RSR 0x%x TRSR 0x%x\n",
+ 	    ufs_rd(REG_UTRLRSR), ufs_rd(REG_UTMRLRSR));
+ 
++	int use_tm = kebab_utmrl || (kebab_225_have && kebab_225_mode != 2);
+ 	uint64_t list = su.dma_pa + DMA_UTRL;
+ 	uint64_t tmlist = su.dma_pa + DMA_UTMRL;
+ 	dma_sync(DMA_UTRL, 1024, true);
+-	dma_sync(DMA_UTMRL, 1024, true);
++	if (use_tm) {
++		dma_sync(DMA_UTMRL, 1024, true);
++	}
+ 
+ 	printf("KEBAB UFS: install UTRLBA 0x%llx UTMRBA 0x%llx\n",
+ 	    (unsigned long long)list, (unsigned long long)tmlist);
+ 	ufs_wr(REG_UTRLBA, (uint32_t)list);
+ 	ufs_wr(REG_UTRLBAU, (uint32_t)(list >> 32));
+-	ufs_wr(REG_UTMRLBA, (uint32_t)tmlist);
+-	ufs_wr(REG_UTMRLBAU, (uint32_t)(tmlist >> 32));
++	if (use_tm) {
++		ufs_wr(REG_UTMRLBA, (uint32_t)tmlist);
++		ufs_wr(REG_UTMRLBAU, (uint32_t)(tmlist >> 32));
++	}
+ 
+ 	uint64_t rl = (uint64_t)ufs_rd(REG_UTRLBA) | ((uint64_t)ufs_rd(REG_UTRLBAU) << 32);
+ 	uint64_t rt = (uint64_t)ufs_rd(REG_UTMRLBA) | ((uint64_t)ufs_rd(REG_UTMRLBAU) << 32);
+@@ -1318,7 +1323,7 @@
+ 	kebab_226_utmrl_rb = rt;
+ 	printf("KEBAB UFS: readback UTRLBA 0x%llx UTMRBA 0x%llx\n",
+ 	    (unsigned long long)rl, (unsigned long long)rt);
+-	if (rl != list || rt != tmlist) {
++	if (rl != list || (use_tm && rt != tmlist)) {
+ 		printf("KEBAB UFS: host did not keep both list bases\n");
+ 		return EIO;
+ 	}
+@@ -1897,6 +1902,10 @@
+ 		unsigned int col = 0;
+ 		uint64_t pos = 0;
+ 		uint64_t print_from = (total > 60000) ? total - 60000 : 0;
++		int fwlogfull = 0;
++		if (PE_parse_boot_argn("kebabfwlogfull", &fwlogfull, sizeof(fwlogfull)) && fwlogfull) {
++			print_from = 0;
++		}
+ 		for (uint64_t i = 0; i < total; i++) {
+ 			char c = (char)data[i % data_size];
+ 			if (c == '\r') {
+@@ -2275,7 +2284,21 @@
+ 					kebab_234a = 1;
+ 				}
+ 			}
++			{
++				int u = 0;
++				if (PE_parse_boot_argn("kebabutmrl", &u, sizeof(u)) && u != 0) {
++					kebab_utmrl = 1;
++				}
++			}
+ 		}
++	/*
++	 * Production default: without diagnostic boot args, take the normal UTRL path
++	 * with the task-management list stopped, as the working reference driver does.
++	 */
++	if (!kebab_224_have && !kebab_225_have && !kebab_226d) {
++		kebab_225_mode = 2;
++		kebab_225_have = TRUE;
++	}
+ 	{
+ 		int cold = 0;
+ 		if (PE_parse_boot_argn("kebabcold", &cold, sizeof(cold)) && cold != 0) {
+@@ -2286,7 +2309,6 @@
+ 			int ring = 0;
+ 			boolean_t bad = FALSE;
+ 			if (!kebab_225_have || kebab_225_mode != 2) bad = TRUE;
+-			if (!kebab_226d) bad = TRUE;
+ 			if (PE_parse_boot_argn("kebabring", &ring, sizeof(ring)) && ring) bad = TRUE;
+ 			if (bad) {
+ 				printf("KEBAB UFS: MARK_226_BADARGS mode=%d d=%d ring=%d\n",

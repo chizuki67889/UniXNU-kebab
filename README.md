@@ -14,7 +14,7 @@ One branch builds the iPadOS 17 profile; `--os 17` picks it.
 | `feeds.toml` | Pinned SM8250 source |
 | `configs/kebab_defconfig` | Device kernel settings: device-tree platform, `ArmCpu`, native timer and PAN, source corecrypto and pthread. Device drivers the patches reference resolve to the weak definitions in `scripts/kebab_stubs.c`; `CONFIG_XNU_NATIVE_UFS` is off because storage is the BSD driver |
 | `dts/kebab.dts` | Board tree: includes the shared `sm8250.dtsi` (CPUs, PSCI, GICv3, UFS host) and adds the memory window and the splash reservation |
-| `patches/xnu/series` | Board patch series: the bring-up patch and the `/arm-io/ufshc` ADT patch |
+| `patches/xnu/series` | Board patch series: the bring-up patch, the `/arm-io/ufshc` ADT patch and the normal UTRL path patch |
 | `proprietary-files.txt` | Firmware input paths, sources and hashes; nothing there is committed |
 | `package/` | Device kit (`package/unixnu.toml`): boot menu configuration |
 | `scripts/` | Archive builders, patchers and `package.sh` |
@@ -31,10 +31,11 @@ Tested on a KB2000 (12+256, unlocked). Hardware observations are in
 | Area | State |
 | --- | --- |
 | Firmware, boot menu, payload volume, DarwinBoot | verified on hardware; the boot image carries the handset live device tree as its firmware FDT (staged by the firmware preflight from `.cache/firmware/live.dtb`), while the format-2 board DTS feeds the ADT only |
+| UEFI UFS stack | `QcomUfsDxe` + EDK2 `UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe` added in `uefi-kebab` `35b4ab2`; vendor `UFSDxe` removed; the menu boots, while stack binding/read remains unconfirmed and the XNU first doorbell still fails |
 | Kernel build | `scripts/package.sh` builds it with upstream UniXNU `d85c45e8`; the `package` workflow runs the same command on a macOS runner and needs the proprietary inputs under `.cache/firmware` |
-| UFS PHY, link and host | up: `KebabUfsClockDxe` runs the vendor QMP v4 sequence in firmware and reports `pcs raw 1 ready 1 at 0 ms`; the host reads `HCS 0x1cf` with `utrlrdy`, `utmrrdy`, `uicrdy` set and no error, UIC `DME_LINKSTARTUP` returns `IS 0x0`, and both request lists are installed |
-| First UFS command | blocked: the first doorbell's descriptor fetch wedges the interconnect (`0x05C6/0x900E`). The layer upstream has and this port does not is the `ufs-ddr` interconnect vote (`icc_set_bw`) in `ufs_qcom_icc_init()` |
-| BSD init and root | the old-fw kernel reaches `bsd_init` and `mountroot`; `IOFindBSDRoot` waits for the root device, which is the blocked UFS command above. The 2026-12-19 build reaches `bsd_init` and `vfs_mountroot`; the mountroot loop reports `root unavailable: 22` and `cannot mount root, error = 19`, with no panic visible |
+| UFS PHY, link and host | up: `KebabUfsClockDxe` runs the vendor QMP v4 sequence in firmware and reports `pcs raw 1 ready 1 at 0 ms`; the host reads `HCS 0x1cf` with `utrlrdy`, `utmrrdy`, `uicrdy` set and no error, UIC `DME_LINKSTARTUP` returns `IS 0x0`; the current normal path installs the UTRL list and leaves the task-management base alone |
+| First UFS command | blocked: the first doorbell's descriptor fetch wedges the interconnect (`0x05C6/0x900E`). The UEFI UFS stack and the normal UTRL path still end at `KEBAB UFS: MARK_PRE ringing slot 0` -> 900E (2026-12-19). The known upstream gap is the `ufs-ddr` interconnect vote (`icc_set_bw`) in `ufs_qcom_icc_init()` |
+| BSD init and root | the old-fw kernel reaches `bsd_init` and `mountroot`; `IOFindBSDRoot` waits for the root device, which is the blocked UFS command above. The 2026-12-19 upstream-sync kernel (`2d093b3c`) reached `bsd_init` and `vfs_mountroot` when no doorbell was attempted; the mountroot loop reports `root unavailable: 22` and `cannot mount root, error = 19`, with no panic visible. The current normal-UFS image (`251b7a17`) stops at `MARK_PRE` -> 900E before mountroot |
 | Display, touch, GPU, Wi-Fi | not started; the defconfig keeps those drivers off |
 
 Directions already ruled out on hardware, with the images that show it, are
@@ -106,13 +107,14 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-k
   7.3 MiB packed); `UniXNURamDiskDxe` publishes it from
   `/chosen/linux,initrd-start`, whose FDT address the firmware SEC passes on in
   an entry-argument HOB. The payload is no longer embedded in the FD.
-- **Boot image:** the 2026-12-19 build (`boot.img` sha256 `f42cf528...`, kernel
-  `2d093b3c...`) with the handset live DTB as the firmware FDT reaches the UniXNU
-  menu; its xnu entry launches the source-built kernel, which reaches `bsd_init`
-  and `vfs_mountroot` and loops on the UFS root (`root unavailable: 22`,
-  `bdswp: open failed 19`, `cannot mount root, error = 19`). The same source
-  image with the minimal format-2 DTB returns to fastboot; the Mu-Silicium kebab
-  tree also returns to fastboot (see `docs/bring-up.md`).
+- **Boot image:** the 2026-12-19 upstream-sync build (`boot.img` sha256
+  `f42cf528...`, kernel `2d093b3c...`) with the live DTB reaches the UniXNU menu
+  and its xnu entry reaches `bsd_init`/`vfs_mountroot` when no UTRL doorbell is
+  attempted. The later UEFI-stack images (`fda9930...` with the diagnostic kernel
+  and `f40dfe76...` with the normal kernel `251b7a17...`) boot the menu; xnu still
+  stops at `KEBAB UFS: MARK_PRE ringing slot 0` and the handset drops to 900E.
+  The same source with the minimal format-2 DTB, and the Mu-Silicium kebab tree,
+  return to fastboot (see `docs/bring-up.md`).
 - Outputs land under `out/kebab/<profile>/<config>/` of the UniXNU checkout:
   `boot/boot.img`, `payload/payload.img`, `kernel/kernel.macho` and
   `package.manifest.json`.
@@ -127,13 +129,15 @@ everything and finishes in a few minutes. The repository carries the official
 runs on push and pull request.
 
 The build checkout is upstream UniXNU `main` (`d85c45e8`, synced 2026-12-19) with
-the components it pins; `uefi-kebab` is `fe6fb2bf` (Mu-Silicium upstream main
-`01ab3b32` merged). `scripts/package.sh` is the upstream `templates/package.sh`
-unchanged. Two patches in [`docs/patches/`](docs/patches/) are applied on top:
-`darwinboot-kebab.patch`, rebased to DarwinBoot `f4fda81` and applied by the
-firmware preflight to the component, and `unixnu-bootimg-dtb.patch`, applied by
-hand to the UniXNU checkout because upstream main only appends the device tree
-to the kernel while the OnePlus 8T ABL requires the header dtb field.
+the components it pins; `uefi-kebab` is `35b4ab2` (Mu-Silicium upstream main
+`01ab3b32` merged, plus `QcomUfsDxe` and the EDK2 UFS stack). `scripts/package.sh`
+is the upstream `templates/package.sh` unchanged. Two patches in
+[`docs/patches/`](docs/patches/) are applied on top: `darwinboot-kebab.patch`,
+rebased to DarwinBoot `f4fda81` and applied by the firmware preflight to the
+component, and `unixnu-bootimg-dtb.patch`, applied by hand to the UniXNU checkout
+because upstream main only appends the device tree to the kernel while the
+OnePlus 8T ABL requires the header dtb field. The board's XNU series also carries
+`patches/xnu/10063-kebab-ufs-normal.patch` for the normal UTRL path.
 See the [packaging script](https://unixnu.com/porting/packaging) page for the
 fixed steps and the `board.toml` keys.
 
@@ -178,9 +182,15 @@ every image and measurement. The short version:
   link up.
 - The firmware's `ArmSmmuDetach()` covers every stream except the display ones,
   so the UFS stream ids `0x0e0` and `0x4e0` are re-opened as bypass.
-- What remains is the data path. Upstream votes maximum bandwidth on the
-  `ufs-ddr` interconnect before initialising the controller; this port has no
-  RPMh/ICC path yet, and that is the next piece of work.
+- The firmware fork now builds the EDK2 UFS stack (`QcomUfsDxe` +
+  `UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe`) and removes the vendor `UFSDxe`
+  that failed at entry. The menu boots, but the stack's own binding/read success
+  is still unconfirmed, and neither the stack nor the normal UTRL kernel path
+  (no diagnostic flags, no task-management base, no `kebabgcc`) unblocks the
+  first doorbell: both images end at `MARK_PRE` -> 900E.
+- What remains is the data path. The known upstream difference is the `ufs-ddr`
+  interconnect vote (`icc_set_bw`), cast through RPMh; verify that the UEFI stack
+  actually binds first, then implement the vote.
 
 ## License
 

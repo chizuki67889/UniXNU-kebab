@@ -24,6 +24,7 @@ XNU sources by the kernel step:
 | --- | --- |
 | `10063-kebab-bringup.patch` | the bring-up: pexpert GIC/timer and console for the board, 4 KiB early boot, BSD UFS driver (`bsd/dev/kebab_ufs.c`), BSD init changes |
 | `10063-kebab-adt-ufshc.patch` | the follow-up for the format 2 ADT: `kebab_ufs.c` reads the UFS host from `/arm-io/ufshc` and translates the offset through `/arm-io` `ranges` |
+| `10063-kebab-ufs-normal.patch` | default normal UTRL flow when no diagnostic boot args are given: leaves the task-management list base alone unless `kebabutmrl=1`, sets the UTRD interrupt bit for mode 2, and adds `kebabfwlogfull` to scan the full firmware log ring. The 2026-12-19 normal-path test still stopped at `MARK_PRE` -> 900E |
 
 `docs/patches/xnu-history/` keeps the earlier iteration patches (staging markers,
 timed resets, probe variants) for the record; none is in the series.
@@ -33,8 +34,17 @@ timed resets, probe variants) for the record; none is in the series.
 The kebab platform package is published as
 [`chizuki67889/uefi-kebab`](https://github.com/chizuki67889/uefi-kebab), a
 Mu-Silicium fork. The fork's recent commits are the kebab platform package, the
-UFS PHY bring-up, the SEC entry-argument HOB for the initrd handoff, and the
-Mu_Basecore patch in `Resources/MuPatches/mu-basecore-kebab.patch`.
+UFS PHY bring-up, the SEC entry-argument HOB for the initrd handoff, the
+Mu_Basecore patch in `Resources/MuPatches/mu-basecore-kebab.patch`, and the
+EDK2 UFS stack (`QcomUfsDxe` from GFander/kebab-UEFI plus
+`UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe`, with the vendor `UFSDxe` removed;
+`uefi-kebab` `35b4ab2`).
+
+The UEFI stack boots the menu, but its own binding/read success is not yet
+confirmed, and it did not unblock XNU's first UTRL doorbell: images `fda9930...`
+and `f40dfe76...` still drop to 900E at `MARK_PRE`. The bring-up log has the
+details; the stack is in the firmware revision but is not yet a validated
+solution to the doorbell gate.
 
 The boot image's firmware FDT is the phone's own live device tree, not
 `dts/kebab.dts`: the format-2 board DTS feeds only the common ADT generator. The

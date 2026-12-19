@@ -33,7 +33,11 @@ The firmware checkout is `chizuki67889/uefi-kebab`, a fork of
 `Project-Silicium/Mu-Silicium`. Vendor firmware blobs it may reference live in
 upstream's `Binaries` submodule (`Project-Silicium/Device-Binaries`); this
 device repository only pins the firmware tree and applies the kebab patches that
-are recorded under `docs/patches/`.
+are recorded under `docs/patches/`. `QcomUfsDxe` in the firmware fork is adapted
+from [`GFander/kebab-UEFI`](https://github.com/GFander/kebab-UEFI) under
+BSD-2-Clause-Patent; the EDK2 `UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe`
+components come from Mu_Basecore, and the vendor
+`Binaries/kebab/QcomPkg/Drivers/UFSDxe` is disabled by the kebab platform.
 
 ## Apple material
 

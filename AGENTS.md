@@ -30,7 +30,7 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-k
 
 The firmware step applies `board.toml` `[firmware] patches` — `Resources/MuPatches/mu-basecore-kebab.patch` in `uefi-kebab` — to the edk2 (Mu_Basecore) checkout and runs the preflight (`scripts/kebab-firmware-preflight.py`). The preflight checks the handset's live device tree at `.cache/firmware/live.dtb` against the SHA-256 in `proprietary-files.txt`, copies it to `../device-tree/firmware.dtb` for `[bootimg] dtb`, and applies `docs/patches/darwinboot-kebab.patch` to the DarwinBoot component.
 
-The checkout is upstream UniXNU `main` (`d85c45e8`, synced 2026-12-19); `uefi-kebab` is `fe6fb2bf` (Mu-Silicium upstream `01ab3b32` merged). `docs/patches/unixnu-bootimg-dtb.patch` is a framework patch that has to be applied by hand to that checkout (`git -C ../UniXNU apply ../UniXNU-kebab/docs/patches/unixnu-bootimg-dtb.patch`): upstream main appends the device tree to the kernel but leaves the header dtb field empty, and the 8T ABL rejects that. `docs/patches/darwinboot-kebab.patch` is rebased to the new DarwinBoot `f4fda81`; upstream retries `GetMap` 16 times but has no excluded-range window for the iPadOS 17 profile, so the patch stays.
+The checkout is upstream UniXNU `main` (`d85c45e8`, synced 2026-12-19); `uefi-kebab` is `35b4ab2` (Mu-Silicium upstream `01ab3b32` merged, plus `QcomUfsDxe` and the EDK2 UFS stack). `docs/patches/unixnu-bootimg-dtb.patch` is a framework patch that has to be applied by hand to that checkout (`git -C ../UniXNU apply ../UniXNU-kebab/docs/patches/unixnu-bootimg-dtb.patch`): upstream main appends the device tree to the kernel but leaves the header dtb field empty, and the 8T ABL rejects that. `docs/patches/darwinboot-kebab.patch` is rebased to the new DarwinBoot `f4fda81`; upstream retries `GetMap` 16 times but has no excluded-range window for the iPadOS 17 profile, so the patch stays.
 
 The hardware tree is format 2: `dts/kebab.dts` includes the SoC `sm8250.dtsi`, and the common ADT generator builds the ADT from the compiled tree, the OS profile identity and the board `[adt]` tables. `[payload.adt]` holds only the platform seed inputs and the DarwinBoot window; do not add a device ADT tool. The payload is the boot image Android ramdisk, published by `UniXNURamDiskDxe`; the firmware FD is the 3 MiB FVMAIN only. `scripts/package.sh --check` stops after deps, preflight and patches: it takes a
 minute and is the fastest way to tell whether pins, patches and configuration
@@ -56,16 +56,20 @@ Outputs land under `out/kebab/ipados-17.7.11-21H461/kebab/`: `kernel/kernel.mach
 ## Current stage (2026-12-19)
 
 * Firmware, boot menu, payload volume and DarwinBoot are verified on hardware.
+* The firmware fork `35b4ab2` builds `QcomUfsDxe` with EDK2 `UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe` and removes the vendor `UFSDxe`; the menu boots, but the stack's own binding/read success is unconfirmed.
 * 2026-12-19: the format-2 boot image with the handset's live device tree as the boot image firmware FDT (`.cache/firmware/live.dtb` -> `device-tree/firmware.dtb`) reaches the UniXNU menu with the xnu entry (`v-olddtb.img`). The same image with the minimal format-2 `hardware.dtb`, and a build with the Mu-Silicium kebab tree, return to fastboot.
 * The old-fw images `noBootLog247-S-boot.img` / `noBootLog251-A-boot.img` boot when flashed directly (FD-embedded payload, no ramdisk).
-* The 2026-12-19 build's xnu entry launches the source-built upstream kernel with the format-2 ADT; it reaches `bsd_init` and `vfs_mountroot` and loops on the UFS root (`root unavailable: 22`, `bdswp: open failed 19`, `cannot mount root, error = 19`). The UFS data path is still blocked by the missing `ufs-ddr` interconnect vote. The old-fw kernel also builds and boots to `bsd_init` and `mountroot`.
+* The 2026-12-19 upstream-sync kernel (`2d093b3c`) reached `bsd_init` and `vfs_mountroot` when no UTRL doorbell was attempted; it loops on the UFS root (`root unavailable: 22`, `bdswp: open failed 19`, `cannot mount root, error = 19`). The current normal UFS path (`251b7a17`, no diagnostic flags, task-management base skipped, no `kebabgcc`) still stops at `KEBAB UFS: MARK_PRE ringing slot 0` and drops to 900E. The old-fw kernel also builds and boots to `bsd_init` and `mountroot`.
 * UFS: the PHY locks and the link is up from firmware (`pcs raw 1 ready 1 at
-  0 ms`), the host is ready (`HCS 0x1cf`, `err 0`), UIC link startup is clean and
-  both request lists are installed. The first doorbell's descriptor fetch wedges
-  the interconnect (`0x05C6/0x900E`).
+  0 ms`), the host is ready (`HCS 0x1cf`, `err 0`), and UIC link startup is
+  clean. The current normal path installs the UTRL list and leaves the
+  task-management base alone. The first doorbell's descriptor fetch wedges the
+  interconnect
+  (`0x05C6/0x900E`); adding the UEFI UFS stack did not unblock it (2026-12-19).
 * The layer upstream has and this port does not is the `ufs-ddr` interconnect
-  vote (`icc_set_bw`) in `ufs_qcom_icc_init()`, cast through RPMh. Nothing else
-  in the upstream sequence is missing.
+  vote (`icc_set_bw`) in `ufs_qcom_icc_init()`, cast through RPMh. Whether the
+  UEFI UFS stack itself binds/reads UFS is still unconfirmed and must be verified
+  before treating the vote as the only gate.
 * Display, touch, GPU and Wi-Fi are not started; the defconfig keeps them off.
 
 ## Do not retry without new information

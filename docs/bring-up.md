@@ -25,8 +25,9 @@ and the payload is the boot image's Android ramdisk, published by
 UniXNURamDiskDxe through the SEC entry-argument HOB.
 
 The build environment is upstream UniXNU `main` `d85c45e8` (2026-12-19 sync) with
-the components it pins; the firmware fork is `uefi-kebab` `fe6fb2bf` (Mu-Silicium
-upstream `01ab3b32` merged).
+the components it pins; the firmware fork is `uefi-kebab` `35b4ab2` (Mu-Silicium
+upstream `01ab3b32` merged), which adds the EDK2 UFS stack and `QcomUfsDxe` and
+removes the failing vendor `UFSDxe`.
 
 **Boot image (2026-12-18/19).** The format 2 boot image's firmware FDT must be
 the handset's live device tree, not the compiled format-2 hardware tree: the
@@ -42,12 +43,21 @@ directly. The earlier 2026-12-14 rejection runs and the 2026-12-18 baseline
 failure on 247-S after `set_active` were superseded by these direct-flash
 results.
 
-**XNU (2026-12-19).** Selecting xnu on the 2026-12-19 build starts the
-source-built kernel (`2d093b3c...`) with the format-2 ADT. It reaches `bsd_init`
-and `vfs_mountroot` and then loops on the UFS root (`KEBAB UFS: root
-unavailable: 22`, `bdswp: open failed 19 for dev 0x6000000`, `cannot mount root,
-error = 19`); no panic is visible. The missing `ufs-ddr` interconnect vote
-remains the next gate.
+**XNU (2026-12-19).** Selecting xnu on the upstream-sync build starts the
+source-built kernel (`2d093b3c...`) with the format-2 ADT. In the run where no
+UTRL doorbell was attempted it reaches `bsd_init` and `vfs_mountroot` and then
+loops on the UFS root (`KEBAB UFS: root unavailable: 22`, `bdswp: open failed 19
+for dev 0x6000000`, `cannot mount root, error = 19`); no panic is visible. The
+current normal UTRL image (`251b7a17...`, below) stops earlier at `KEBAB UFS:
+MARK_PRE ringing slot 0` and the handset drops to 900E. The missing `ufs-ddr`
+interconnect vote remains the next gate after confirming the UEFI UFS stack.
+
+**UFS data path (2026-12-19, later).** The firmware fork now builds the EDK2 UFS
+stack (`QcomUfsDxe` + `UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe`) and removes
+the vendor `UFSDxe`. The menu still boots, but both the diagnostic kernel and
+the normal UTRL kernel still drop to 900E at the first doorbell. Whether the UEFI
+stack binds/reads UFS is unconfirmed; it is not yet evidence about which layer
+the doorbell wedge lies in. See the new section at the end.
 
 ### State before that (2026-12-13)
 
@@ -91,6 +101,7 @@ commands (248-A..250-A), DMA-window placement (246-A), SMMU stream detach
 - 2026-12-13 evening — DME is not available, and the data path is the only gate
 - 2026-12-13 late — what upstream does, and the one gap that is left
  - 2026-12-18/19 — boot image firmware FDT and upstream sync
+ - 2026-12-19 (later) — UEFI UFS stack and normal XNU UTRL flow
 
 ---
 
@@ -3045,3 +3056,48 @@ logs reported `root unavailable: 5`. No panic is visible; the loop repeats.
 Screenshot `17976430116617942085363396796414.jpg`, sha256
 `651f78c354839f919c3818156fe1da6f7438208f12c31134917ca540399fc16e`, captured
 2026-12-19 09:17. The missing `ufs-ddr` interconnect vote remains the next gate.
+
+---
+
+## 2026-12-19 (later) — UEFI UFS stack and normal XNU UTRL flow
+
+The vendor `UFSDxe` failed in its entry point, so until now ABL was the only
+component that had ever brought UFS up. Firmware commit `35b4ab2` in
+`uefi-kebab` replaces that path:
+
+* `QcomUfsDxe` (adapted from GFander/kebab-UEFI) is the host adapter for the
+  EDK2 `UfsPassThruDxe`, `ScsiBusDxe` and `ScsiDiskDxe` stack;
+* the three EDK2 modules are built into the kebab DSC/FDF after
+  `KebabUfsClockDxe`, and `UFS UFS REGS` (0x01D80000, 0x20000) is in
+  `MemoryMapLib`;
+* the vendor `Binaries/kebab/QcomPkg/Drivers/UFSDxe` is disabled in
+  `APRIORI.inc` and `DXE.inc`.
+
+`QcomUfsDxe` keeps `SkipHceReenable=TRUE`, sets `SkipLinkStartup=FALSE` so EDK2
+issues `DME_LINKSTARTUP`, and carries `[KUFSUFS]` debug traces. The build's
+`FVMAIN.inf` lists `QcomUfsDxe`, `UfsPassThruDxe`, `ScsiBusDxe` and
+`ScsiDiskDxe`; the old vendor-UFSDxe FFS directory is stale and is not in the
+final FV. The menu still boots with this firmware.
+
+| image | kernel | firmware FD | boot arguments (UFS-relevant) | result |
+| --- | --- | --- | --- | --- |
+| `ufs-stack-test-fda9930-boot.img` | `2d093b3c...` | `b9b4c926...` | `kebab225mode=2 kebab226d=1 kebab231s=1`, `kebabgcc=1` | menu then `MARK_231_PRE ringing slot 0` -> USB 900E |
+| `ufs-normal-test-f40dfe76-boot.img` | `251b7a17...` | `5a5a1777...` | none (normal UTRL default), `kebabfwlogfull=1`, no `kebabgcc` | menu then `MARK_PRE ringing slot 0` -> USB 900E |
+
+The second image uses a new board XNU patch,
+`patches/xnu/10063-kebab-ufs-normal.patch`: with no diagnostic boot arguments
+the UFS driver defaults to the normal UTRL mode, the takeover no longer requires
+`kebab_226d`, the task-management list base is left alone unless
+`kebabutmrl=1` (or a non-mode-2 diagnostic path), mode 2 sets the UTRD
+interrupt bit (bit 24), and `kebabfwlogfull=1` makes the firmware-log dump scan
+the whole ring. This is the normal flow the working reference driver uses; it
+still stops at the first UTRL doorbell.
+
+**Result.** Neither the UEFI UFS stack nor the normal XNU UTRL flow unblocks the
+first doorbell. Whether the UEFI stack itself binds/reads UFS is unconfirmed:
+the firmware log dump at the start of `kebab_ufs_init()` is quickly scrolled off
+by the later UFS/mountroot output, and the proposed stop-after-dump option was
+not built. That check comes before concluding that the remaining gap is only the
+`ufs-ddr` interconnect vote. The 2026-12-19 upstream-sync image without any
+attempted doorbell remains the safe fallback for reaching the menu and the
+`bsd_init`/`vfs_mountroot` loop.
