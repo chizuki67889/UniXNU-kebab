@@ -34,7 +34,7 @@ Tested on a KB2000 (12+256, unlocked). Hardware observations are in
 | Kernel build | `scripts/package.sh` builds it with upstream UniXNU `d85c45e8`; the `package` workflow runs the same command on a macOS runner and needs the proprietary inputs under `.cache/firmware` |
 | UFS PHY, link and host | up: `KebabUfsClockDxe` runs the vendor QMP v4 sequence in firmware and reports `pcs raw 1 ready 1 at 0 ms`; the host reads `HCS 0x1cf` with `utrlrdy`, `utmrrdy`, `uicrdy` set and no error, UIC `DME_LINKSTARTUP` returns `IS 0x0`, and both request lists are installed |
 | First UFS command | blocked: the first doorbell's descriptor fetch wedges the interconnect (`0x05C6/0x900E`). The layer upstream has and this port does not is the `ufs-ddr` interconnect vote (`icc_set_bw`) in `ufs_qcom_icc_init()` |
-| BSD init and root | `bsd_init` is reached and the boot continues to `mountroot`; `IOFindBSDRoot` waits for the root device, which is the blocked UFS command above |
+| BSD init and root | the old-fw kernel reaches `bsd_init` and `mountroot`; `IOFindBSDRoot` waits for the root device, which is the blocked UFS command above. The source-built upstream kernel has not yet been observed past the boot image |
 | Display, touch, GPU, Wi-Fi | not started; the defconfig keeps those drivers off |
 
 Directions already ruled out on hardware, with the images that show it, are
