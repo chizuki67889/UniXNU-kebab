@@ -2997,3 +2997,14 @@ DarwinBoot `f4fda81` (upstream now retries `GetMap` 16 times; the DRAM-base
 boot image firmware FDT is now staged by the firmware preflight from
 `.cache/firmware/live.dtb` into `device-tree/firmware.dtb`; the format-2
 `dts/kebab.dts` feeds only the common ADT generator.
+
+### 2026-12-19 source-kernel build
+
+`scripts/package.sh --os 17 --uefi ../uefi-kebab` at device commit `c161729e...`,
+with upstream UniXNU `d85c45e8` and `uefi-kebab` `fe6fb2bf`, completed:
+`kernel.macho` `2d093b3c...` (46,956,544 B), `payload.img` `812bb10c...`
+(67,108,864 B), `boot.img` `f42cf528...` (10,326,016 B; firmware FDT
+`8ba6ed34...`, FD `35b0360f...`). The manifest records ArmCpu `1e2da726`,
+ArmDTPlatform `e8bd8d5`, DarwinBoot `f4fda813` and XnuPrelink `6f4a567b` from
+the synced framework. The image was flashed to `boot_a` on the KB2000 on
+2026-12-19 08:56; the handset left fastboot without a 900E crash port.

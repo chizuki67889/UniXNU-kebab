@@ -69,7 +69,8 @@ findings = [
   "KebabBootLog reads the 32 checkpoint bytes at 0xB9000010, prints the set list and clears the flags; CacheMaintenanceLib flushes the clear.",
   "The current firmware has SCM and SDCC but no UFS block device: UFSDxe is removed for the vendor assert, TzDxeLA is disabled and SdccDxe does not replace UFS.",
   "The 2026-12-19 upstream sync moved DarwinBoot from 59fcf5d to f4fda813. Upstream now retries GetMap 16 times and provides /chosen/darwinboot-memory-floor with the excluded-range window for macOS 27 profiles; the iPadOS 17 profile has no excluded-range window, so docs/patches/darwinboot-kebab.patch stays and was rebased (DRAM-base AllocateWindow preference, 16 ExitBootServices retries).",
-  "The firmware preflight now also stages the boot image firmware FDT: it checks .cache/firmware/live.dtb against the sha256 in proprietary-files.txt and copies it to device-tree/firmware.dtb (board [bootimg] dtb). The Mu-Silicium kebab tree returns to fastboot as the boot image DTB."
+  "The firmware preflight now also stages the boot image firmware FDT: it checks .cache/firmware/live.dtb against the sha256 in proprietary-files.txt and copies it to device-tree/firmware.dtb (board [bootimg] dtb). The Mu-Silicium kebab tree returns to fastboot as the boot image DTB.",
+  "2026-12-19 host build: the firmware step initialized the Mu-Silicium submodules at the synced pins, the rebased DarwinBoot patch applied, the preflight staged device-tree/firmware.dtb (sha 8ba6ed34...), and the EDK II build produced SILICIUM_UEFI.fd sha 35b0360f... (boot.json fd_sha256)."
 ]
 completion = ["Firmware boots from boot_a, the menu is rendered on the panel, the keys navigate it and the log is readable."]
 limits = ["USB is not brought up in the firmware; the only log transport is the panel."]
@@ -80,6 +81,12 @@ reference = "docs/bring-up.md"
 command = "fastboot flash boot_a out/darwin-boot.img; fastboot reboot"
 revision = "97f6fea12dae49a1bbc30ccd22c098b82b97dbe4"
 result = "UniXNU menu on the KB2000 panel listing the payload entry, keys working, full firmware and DarwinBoot log readable."
+[[area.evidence]]
+kind = "host"
+reference = "docs/bring-up.md"
+command = "scripts/package.sh --os 17 --uefi ../uefi-kebab"
+revision = "c161729e3340dc13790f8ad16160b56dd85d7622"
+result = "Firmware built with the rebased DarwinBoot patch and the staged live firmware FDT; SILICIUM_UEFI.fd sha256 35b0360fea601c651cc040b585ccc951dbcc99698039e7f8d6e3581fe92ebfb3 (boot.json fd_sha256)."
 
 [[area]]
 id = "cpu"
@@ -288,7 +295,8 @@ findings = [
   "The bring-up kernel grew to six ret patches on 2026-10-30: PE_create_console, vcattach, vc_progress_initialize, PE_get_default, initialize_screen and kperf_init_early (sha256 9531eef048f30eba31d159194260e19044fec25b9cd605cbbb2c82ca997d1461).",
   "The 2026-10-30 evening bring-up kernel grew to eight ret patches: the six above plus vm_commpage_init and vm_commpage_text_init (sha256 63ac20f91988a04f96396408f1d0b1248784d805a5c2e0eee3632082cbef49f4), used to bisect past the commpage stall.",
   "The 2026-10-31 bring-up kernel is kernel-bsd9: sixteen patches on top of the source build - ret for PE_create_console, vcattach, vc_progress_initialize, PE_get_default, initialize_screen, kperf_init_early, vm_commpage_init, vm_commpage_text_init, OSKextLog, OSKextRemoveKextBootstrap, machine_lockdown, kernel_list_tests, kernel_do_post and PE_lockdown_iokit, mov x0,#0 over the OSKext::copyKexts call in loadSecurityExtensions, and a nop over the ml_set_interrupts_enabled(1) call in kernel_bootstrap_thread.",
-  "The 2026-10-31 evening bring-up kernel is kernel-bsd11: kernel-bsd9 plus a ret for vm_set_restrictions and a mov x0,#0; ret for kernel_do_post, whose return value kernel_bootstrap_thread checks with cbnz before the Assert path at 0xfffffff007984414."
+  "The 2026-10-31 evening bring-up kernel is kernel-bsd11: kernel-bsd9 plus a ret for vm_set_restrictions and a mov x0,#0; ret for kernel_do_post, whose return value kernel_bootstrap_thread checks with cbnz before the Assert path at 0xfffffff007984414.",
+  "2026-12-19 host build: scripts/package.sh --os 17 --uefi ../uefi-kebab with upstream UniXNU d85c45e8 (device commit c161729e...) and uefi-kebab fe6fb2bf completed: kernel.macho 2d093b3c... (46,956,544 B), payload.img 812bb10c... (67,108,864 B), boot.img f42cf528... (10,326,016 B; firmware FDT sha 8ba6ed34..., FD sha 35b0360f...). The manifest revisions list the synced component pins (ArmCpu 1e2da726, ArmDTPlatform e8bd8d5, DarwinBoot f4fda813, XnuPrelink 6f4a567b, framework d85c45e8)."
 ]
 completion = ["The boot image loads, the menu appears and the kernel is entered."]
 limits = ["The format-2 boot image reaches the UniXNU menu with the handset live device tree as the boot image firmware FDT. The source-built upstream kernel is not yet validated past the boot image on hardware, and the UFS data path remains blocked by the missing ufs-ddr interconnect vote. The manual package workflow needs the proprietary live.dtb in .cache/firmware; it is not in the repository."]
@@ -303,6 +311,13 @@ result = "The image boots to the menu, the payload volume mounts and the kernel 
 kind = "source"
 reference = "scripts/kebab-firmware-preflight.py"
 result = "Firmware preflight: applies docs/patches/darwinboot-kebab.patch to the DarwinBoot component (idempotent); the payload no longer needs a preflight, it is the boot image Android ramdisk."
+[[area.evidence]]
+kind = "host"
+reference = "docs/bring-up.md"
+command = "scripts/package.sh --os 17 --uefi ../uefi-kebab"
+revision = "c161729e3340dc13790f8ad16160b56dd85d7622"
+result = "Build completed with upstream UniXNU d85c45e8 and uefi-kebab fe6fb2bf: kernel.macho 2d093b3c... (46,956,544 B), payload.img 812bb10c... (67,108,864 B), boot.img f42cf528... (10,326,016 B; firmware FDT 8ba6ed34..., FD 35b0360f...)."
+
 [[area]]
 id = "diagnostics"
 status = "device-verified"
