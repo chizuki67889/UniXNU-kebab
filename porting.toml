@@ -470,7 +470,8 @@ procedure = [
 findings = [
   "The board.toml boot-image changes (ramdisk_compression, ramdisk_offset, ramdisk_max_bytes) and the DTS bootloader identification properties do not change the cellular inputs: no modem component, firmware or QMI/QRTR transport is selected yet.",
   "Cellular is outside the current scope: the port has not reached the baseband, so the modem stays in the state the bootloader leaves it in",
-  "2026-12-19: board.toml and proprietary-files.txt changed in the upstream sync and firmware FDT move (the live DTB cache is now a build input); no modem, firmware or driver state changed, and cellular stays planned."
+  "2026-12-19: board.toml and proprietary-files.txt changed in the upstream sync and firmware FDT move (the live DTB cache is now a build input); no modem, firmware or driver state changed, and cellular stays planned.",
+  "2026-12-20: board.toml gained the kebabfwlogstop diagnostic boot argument and docs/bring-up.md the UFS firmware-log evidence; no modem component, firmware partition, QMI/QRTR transport or SIM input changed, and cellular stays planned."
 ]
 completion = [
   "Active once a cellular component is selected and a QMI/QRTR service answers on the device",
