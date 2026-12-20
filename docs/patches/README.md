@@ -7,9 +7,9 @@ repository.
 
 | Patch | Applies to | Purpose |
 | --- | --- | --- |
-| `darwinboot-kebab.patch` | `drivers/DarwinBoot` (UniXNU component, pinned at `f4fda81` by upstream main) | kebab load-address fix: `AllocateWindow` prefers the base of DRAM and skips memory below `0x40000000`, and `ExitBootServices` retries 16 times. The generic lowest fit lands at `0x7D000` and the kernel faults during relocation. Upstream now retries `GetMap` 16 times and offers the memory-window floor for macOS 27 profiles; the iPadOS 17 profile has no excluded-range window, so the kebab patch stays. Applied (idempotently) by `scripts/kebab-firmware-preflight.py` before the firmware build |
-| `mu-basecore-kebab.patch` | the `{edk2}` (Mu_Basecore) feed checkout | kebab boot fixes in the DXE core: the ExitBootServices notification guard (`Event.c`), the EBS checkpoint marks (`DxeMain.c`), `LockCapsuleInterface` returning early because that handler hangs here (`CapsuleService.c`), and `RamDisk.asl` dropped from the RamDiskDxe INF because `iasl` is unavailable. Applied by `board.toml` `[firmware] patches` from `Resources/MuPatches/mu-basecore-kebab.patch` in `uefi-kebab`, and reverted after the build |
-| `unixnu-bootimg-dtb.patch` | `scripts/unixnu/bootimg.py` in the UniXNU checkout | passes `--dtb` for header version 2 images: the OnePlus 8T ABL rejects an image whose dtb field is empty ("DTB image must not be empty"). Upstream main only appends the tree to the kernel, so this one is applied by hand to the build checkout |
+| `darwinboot-kebab.patch` | `drivers/DarwinBoot` (UniXNU component, pinned at `28bf7ae` by upstream main) | kebab load-address fix: `AllocateWindow` prefers the base of DRAM and skips memory below `0x40000000`, and `ExitBootServices` retries 16 times. The generic lowest fit lands at `0x7D000` and the kernel faults during relocation. Upstream now retries `GetMap` 16 times and offers the memory-window floor for macOS 27 profiles; the iPadOS 17 profile has no excluded-range window, so the kebab patch stays. Applied (idempotently) by `scripts/kebab-firmware-preflight.py` before the firmware build; it still applies cleanly to the `28bf7ae` pin |
+| `mu-basecore-kebab.patch` | the `{edk2}` (Mu_Basecore) feed checkout | kebab boot fixes in the DXE core: the ExitBootServices notification guard (`Event.c`), the EBS checkpoint marks (`DxeMain.c`), `LockCapsuleInterface` returning early because that handler hangs here (`CapsuleService.c`), `RamDisk.asl` dropped from the RamDiskDxe INF because `iasl` is unavailable, and (2026-12-20) `[KUFSERR]`/`[KUFSOK]` diagnostics in `UfsPassThruDxe` (`UfsPassThruHci.c`, `UfsPassThru.c`). Applied by `board.toml` `[firmware] patches` from `Resources/MuPatches/mu-basecore-kebab.patch` in `uefi-kebab`, and reverted after the build |
+| `unixnu-bootimg-dtb.patch` | `scripts/unixnu/bootimg.py` in the UniXNU checkout | passes `--dtb` for header version 2 images: the OnePlus 8T ABL rejects an image whose dtb field is empty ("DTB image must not be empty"). Upstream main only appends the tree to the kernel, so this one is applied by hand to the build checkout; rebased to upstream main `f10b5e9` |
 | `mu-silicium-kebab.patch` | Mu-Silicium | **historical**: the first kebab platform changes (2026-10-30 base), superseded by `uefi-kebab`; kept only for the record |
 | `unixnu-old-fw-local-tweaks.patch` | UniXNU at `old-fw` | **historical**: the uncommitted framework tweaks the retired `old-fw` branch carried; kept for the record. The old-fw branch is tag `archive/old-fw-2026-12-kebab` |
 | `unixnu-adt-nodes.patch` | `scripts/unixnu/` in UniXNU | **historical**: the ADT node injection the old framework needed. Format 2 builds the ADT with the common generator from `dts/kebab.dts` and `dts/sm8250.dtsi`; no device ADT tool exists any more |
@@ -22,7 +22,7 @@ XNU sources by the kernel step:
 
 | Patch | What it does |
 | --- | --- |
-| `10063-kebab-bringup.patch` | the bring-up: pexpert GIC/timer and console for the board, 4 KiB early boot, BSD UFS driver (`bsd/dev/kebab_ufs.c`), BSD init changes |
+| `10063-kebab-bringup.patch` | the bring-up: pexpert GIC/timer and console for the board, 4 KiB early boot, BSD UFS driver (`bsd/dev/kebab_ufs.c`), BSD init changes, the firmware-log dump and the `kebabfwlogstop` diagnostic |
 | `10063-kebab-adt-ufshc.patch` | the follow-up for the format 2 ADT: `kebab_ufs.c` reads the UFS host from `/arm-io/ufshc` and translates the offset through `/arm-io` `ranges` |
 | `10063-kebab-ufs-normal.patch` | default normal UTRL flow when no diagnostic boot args are given: leaves the task-management list base alone unless `kebabutmrl=1`, sets the UTRD interrupt bit for mode 2, and adds `kebabfwlogfull` to scan the full firmware log ring. The 2026-12-19 normal-path test still stopped at `MARK_PRE` -> 900E |
 
@@ -38,13 +38,15 @@ UFS PHY bring-up, the SEC entry-argument HOB for the initrd handoff, the
 Mu_Basecore patch in `Resources/MuPatches/mu-basecore-kebab.patch`, and the
 EDK2 UFS stack (`QcomUfsDxe` from GFander/kebab-UEFI plus
 `UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe`, with the vendor `UFSDxe` removed;
-`uefi-kebab` `35b4ab2`).
+`uefi-kebab` `b271003`, Mu-Silicium upstream `08e225d` merged).
 
-The UEFI stack boots the menu, but its own binding/read success is not yet
-confirmed, and it did not unblock XNU's first UTRL doorbell: images `fda9930...`
-and `f40dfe76...` still drop to 900E at `MARK_PRE`. The bring-up log has the
-details; the stack is in the firmware revision but is not yet a validated
-solution to the doorbell gate.
+The UEFI stack boots the menu and has been bound on hardware, but it has not
+read UFS. On 2026-12-20 the stack installed and reached the PreLinkStartup
+callback; `DME_LINKSTARTUP` completed `UCCS` but returned `UCMDARG2[7:0] = 0x1`
+(FAILURE) while HCS already reported DP. A build that sets
+`SkipLinkStartup=TRUE` to adopt the existing link dropped to 900E in the UEFI
+stage (likely the first UTRL doorbell), the same data-path wall as the kernel's
+`MARK_PRE` images. The bring-up log has the details.
 
 The boot image's firmware FDT is the phone's own live device tree, not
 `dts/kebab.dts`: the format-2 board DTS feeds only the common ADT generator. The

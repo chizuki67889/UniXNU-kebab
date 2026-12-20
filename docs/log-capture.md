@@ -5,7 +5,7 @@
 | Channel | What it gives | How |
 | --- | --- | --- |
 | Panel console | the kernel and firmware console text | photograph the screen; the panel is the only console the kernel has |
-| Firmware log ring | every `DEBUG()` line of the DXE phase, including `[KUFSCLK]`, `[KUFSPHY]`, `[KUFSMMU]` | `kebab_fwlog=1` in `kernel_args`; XNU dumps the ring at UFS init through `KebabFwLogDxe` |
+| Firmware log ring | every `DEBUG()` line of the DXE phase, including `[KUFSCLK]`, `[KUFSPHY]`, `[KUFSMMU]`, `[KUFSUFS]`, `[KUFSERR]` and `[KUFSOK]` | `kebab_fwlog=1` in `kernel_args`; XNU dumps the ring at UFS init through `KebabFwLogDxe`. `kebabfwlogfull=1` scans the whole ring, and `kebabfwlogstop=1` reprints the UFS lines as `FWU|` and halts before any host reset or doorbell |
 | USB recorder | whether the phone rebooted and whether the SoC crashed | `usb225.py` on the host; `REMOVE` = reboot, `ARRIVE ... 900E` = crash (`docs/flashing.md`) |
 | Boot checkpoint ring | 32 "did the kernel get this far" bytes | `KebabBootLog` in the firmware; writer below - legacy, the boot now reaches `mountroot` without it |
 

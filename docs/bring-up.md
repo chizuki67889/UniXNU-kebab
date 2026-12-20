@@ -3101,3 +3101,106 @@ not built. That check comes before concluding that the remaining gap is only the
 `ufs-ddr` interconnect vote. The 2026-12-19 upstream-sync image without any
 attempted doorbell remains the safe fallback for reaching the menu and the
 `bsd_init`/`vfs_mountroot` loop.
+
+## 2026-12-20 — stop-after-firmware-log diagnostic
+
+The stop option was added and built, but has not been run on the handset.
+
+* `10063-kebab-bringup.patch` now parses `kebabfwlogstop=1` right after the first
+  `kebab_fwlog_dump()` in `kebab_ufs_init()`: it calls `kebab_fwlog_ufs()`, which
+  reprints every firmware-log line containing `ufs`/`UFS` (the `[KUFSUFS]` traces
+  and `Ufs`/`UfsPassThru` errors) as `FWU| ...`, repaints the last lines with
+  `kebab_log_dump_top()`, and loops before the host reset and the first
+  doorbell. `board.toml` and `package/unixnu.toml` boot args now
+  include `kebabfwlogstop=1` alongside `kebabfwlog=1 kebabfwlogfull=1`.
+* Native build `analysis/build-fwlogstop-20261220.log` (exit 0) produced
+  `analysis/fwlogstop-60a05d38-boot.img` (boot `60a05d38...`, kernel.macho
+  `ef7154c3...`, firmware FD `40577d23...`, payload `07b53330...`). The old
+  diagnostic images and the fallback are unchanged.
+* Expected read on the stopped panel: `[KUFSUFS] step 7` plus platform-callback
+  phases prove `QcomUfsDxe` installed and `UfsPassThruDxe` reached the HCE/link
+  phases; absence of all `FWU|` lines means the driver never ran, and a failure
+  line names the halt point. This has to be photographed before deciding between
+  fixing the UEFI stack and adding the `ufs-ddr` vote.
+
+**Hardware result (2026-12-20, image `fwlogstop-60a05d38-boot.img`).** The
+handset booted the menu, auto-selected xnu and stopped on the `kebabfwlogstop`
+screen. The firmware log contains `[KUFSUFS] step 1`..`step 7`,
+`QcomUfsDxe install, skipHce=1 skipLink=0`, and
+`[KUFSUFS] platform callback phase 0`, `1`, `2` — the PreHce, PostHce and
+PreLinkStartup callbacks — followed by
+
+```
+UfsControllerInit: Device Detection Fails, Status = Device Error
+Ufs Host Controller Initialization Error, Status = Device Error
+```
+
+There is no phase 3 (PostLinkStartup) and no UFS read. So `QcomUfsDxe` installs
+and `UfsPassThruDxe` binds and reaches the link-startup step, but
+`UfsDeviceDetection` fails; the stack does not bind/read UFS. The PHY log in the
+same boot still reports `pcs ... ready 1 at 0 ms` (the clock/PHY/SMMU lines are
+in the `FWK|` part of the ring). The photos are in `wifi_drop/`; the readable
+one is `17977678161663616455581683118764.jpg` (sha256 `673b9275...`).
+
+The next build adds `[KUFSERR]` prints to the `UfsPassThruDxe` UIC command
+failures (UCRDY/UCCS wait, UCMDARG2 result and HCS/IS at device detection) via
+`Resources/MuPatches/mu-basecore-kebab.patch`; image
+`analysis/ufsdiag-42c156ba-boot.img` (same kernel and payload, firmware FD
+`ed4360ca...`) has not been flashed yet.
+
+**Hardware result 2 (2026-12-20, image `ufsdiag-42c156ba-boot.img`).** The
+firmware diagnostic printed
+
+```
+[KUFSERR] UIC opcode 0x16 result 0x1 arg2 0x1 arg3 0x5
+[KUFSERR] DeviceDetection: linkstartup status Device Error
+UfsControllerInit: Device Detection Fails, Status = Device Error
+```
+
+`0x16` is DME_LINKSTARTUP. The command completes (`UCCS`) but `UCMDARG2[7:0]`
+is `0x1`, which EDK2 maps to UIC control command FAILURE, so EDK2's
+`UfsDeviceDetection` returns `EFI_DEVICE_ERROR` before reading HCS/DP. This
+also corrects the earlier note that DME_LINKSTARTUP "completes normally": the
+kernel only waited for `UCCS` and never checked `UCMDARG2`, so the failure
+result was missed. HCS still reports DP from ABL/`KebabUfsClockDxe`
+(`[KUFSPHY] cfg1 qunipro ... hcs 10F`), i.e. the link is already up and the
+controller rejects a second link startup. Photos:
+`wifi_drop/IMG_20261220_200527.jpg` (sha256 `6e7dfbaa...`),
+`IMG_20261220_200547.jpg` (`13b1f7f9...`), `IMG_20261220_200555.jpg`
+(`169e971f...`).
+
+Follow-up build: `QcomUfsDxe` sets `SkipLinkStartup = TRUE` to adopt the existing
+link, and `UfsPassThru.c` gained `[KUFSOK]` milestone prints (`controller init
+ok`, `NOP IN ok`, `device init ok`, LUN mask, `ExtScsiPassThru installed`) and
+`UfsDeviceDetection` prints HCS/IS/DP when it skips. Image
+`analysis/adoptlink-c941e2b5-boot.img` (boot `c941e2b5...`, firmware FD
+`ee9bd00b...`, kernel.macho `ef7154c3...`, payload `07b53330...`); firmware-only
+build log `analysis/build-adoptlink-firmware-20261220.log` (exit 0).
+
+**Hardware result 3 (2026-12-20, image `adoptlink-c941e2b5-boot.img`).** The
+handset dropped to 900E (USB `05c6:900e`) during the UEFI stage: the kernel
+never reached `kebabfwlogstop`, and no UEFI screen photo was captured, so the
+exact last `[KUFSOK]` milestone is not known. Skipping the link startup let the
+stack move past `UfsDeviceDetection`; the most likely halt is the first UTRL
+doorbell (`UfsExecNopCmds`), the same data-path wall the kernel sees. The phone
+was reflashed to the safe fallback
+`analysis/fallback-new-upstream-f42cf528-boot.img` (boot_a).
+
+## 2026-12-20 — upstream sync
+
+The framework fork was merged with upstream UniXNU `main` `f10b5e9`
+(`ArmCpu` `13a27d44`, `DarwinBoot` `28bf7ae`, `XnuPrelink` `53ff597`) and
+pushed as `389c87d`; it also carries the Linux host fixes (`UNIXNU_XCRUN`,
+`UNIXNU_TCSH` and the header-v2 `--dtb` argument). `uefi-kebab` merged
+Mu-Silicium upstream `08e225d` and was pushed as `b271003`. The device workflow
+now pins those upstream revisions, `docs/patches/unixnu-bootimg-dtb.patch` is
+rebased to `f10b5e9`, and `docs/patches/darwinboot-kebab.patch` applies cleanly
+to `28bf7ae`.
+
+`scripts/package.sh --os 17 --uefi ../uefi-kebab --check` passed (3 XNU patches,
+configuration, OS profile), and a full native build
+(`analysis/build-sync-20261220.log`, exit 0) produced
+`analysis/sync-7b1f10a7-boot.img` (boot `7b1f10a7...`, firmware FD
+`0d936747...`, payload `a117ffa1...`). `kernel.macho` stayed
+`ef7154c3...`, so the component bumps did not change the linked kernel. The
+image was not flashed.

@@ -62,7 +62,7 @@
  		for (uint64_t i = 0; i < total; i++) {
  			char c = (char)data[i % data_size];
  			if (c == '\r') {
-@@ -2275,7 +2284,21 @@
+@@ -2352,7 +2361,21 @@
  					kebab_234a = 1;
  				}
  			}
@@ -84,7 +84,7 @@
  	{
  		int cold = 0;
  		if (PE_parse_boot_argn("kebabcold", &cold, sizeof(cold)) && cold != 0) {
-@@ -2286,7 +2309,6 @@
+@@ -2363,7 +2386,6 @@
  			int ring = 0;
  			boolean_t bad = FALSE;
  			if (!kebab_225_have || kebab_225_mode != 2) bad = TRUE;

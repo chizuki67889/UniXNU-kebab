@@ -141,7 +141,9 @@ loader = "firmware"
 title = "OnePlus 8T (kebab)"
 dram_size = "0xC0000000"   # one contiguous 3 GiB DRAM window at 0x80000000
 panic_screen = false
-# No entry probe: this is the baseline boot image.
+# No entry probe: this is the baseline boot image.  kebabfwlogstop=1 is a
+# diagnostic: the kernel dumps the firmware log and halts before the UFS host
+# reset/doorbell; remove it for a normal boot image.
 kernel_args = [
   "-v",
   "rd=ufsroot0",
@@ -151,6 +153,7 @@ kernel_args = [
   "kt_fixed_zones=120",
   "kebabfwlog=1",
   "kebabfwlogfull=1",
+  "kebabfwlogstop=1",
 ]
 
 # OnePlus ABL on kebab: header v2 / 4096-byte pages. "fastboot boot" is refused by

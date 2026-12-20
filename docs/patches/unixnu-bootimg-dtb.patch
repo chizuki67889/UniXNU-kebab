@@ -1,9 +1,9 @@
 diff --git a/scripts/unixnu/bootimg.py b/scripts/unixnu/bootimg.py
-index 558ca5e2..cd70256a 100644
+index ed13356..152a29f 100644
 --- a/scripts/unixnu/bootimg.py
 +++ b/scripts/unixnu/bootimg.py
-@@ -133,6 +133,13 @@ def build(ctx, uefi, fd, dtb, ramdisk=None, output=None):
-             raise Error(f'encoded ramdisk exceeds the board limit of {maximum} bytes')
+@@ -152,6 +152,13 @@ def build(ctx, uefi, fd, dtb, ramdisk=None, output=None):
+         kernel_path.write_bytes(kernel)
          candidate = scratch / 'boot.img'
          command = ['python3', mkbootimg, '--kernel', kernel_path, '--ramdisk', ramdisk_path, '-o', candidate]
 +        # kebab: header v2 needs a dtb argument - the OnePlus 8T ABL rejects an
