@@ -34,3 +34,14 @@ KSTUB int  native_ram_block_volume_seed(const char *a, int *b, char *c, unsigned
  * path yet, so define it as a null pointer the component can fill in.
  */
 KSTUB void (*arm64_platform_sleep_hook)(int boot_cpu);
+
+/*
+ * Newer ArmCpu revisions also reference the platform idle hooks and the
+ * optional legacy display / GPU state as weak imports.  Provide weak zero
+ * defaults so a clean kernel link resolves them; real drivers override them
+ * when linked.
+ */
+KSTUB void (*arm64_platform_idle_enter_hook)(int cpu_id, int no_local_timer, void *migrate_local_timers);
+KSTUB void (*arm64_platform_idle_resume_hook)(int cpu_id);
+KSTUB volatile unsigned int native_legacy_panel_off = 0;
+KSTUB int sheng_sched_has_active_gpu_render(void) { return 0; }
