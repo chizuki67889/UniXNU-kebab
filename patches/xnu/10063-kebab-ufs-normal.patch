@@ -16,7 +16,7 @@
  		kebab_224_have = TRUE;  /* reuse the path that does not call the dump */
  	} else if (!kebab_224_have) {
  		printf("KEBAB UFS: MARK_224_DEFAULT no kebab224mode, dump only\n");
-@@ -1300,17 +1300,22 @@
+@@ -1481,17 +1481,22 @@
  	printf("KEBAB UFS: lists stopped RSR 0x%x TRSR 0x%x\n",
  	    ufs_rd(REG_UTRLRSR), ufs_rd(REG_UTMRLRSR));
  
@@ -42,7 +42,7 @@
  
  	uint64_t rl = (uint64_t)ufs_rd(REG_UTRLBA) | ((uint64_t)ufs_rd(REG_UTRLBAU) << 32);
  	uint64_t rt = (uint64_t)ufs_rd(REG_UTMRLBA) | ((uint64_t)ufs_rd(REG_UTMRLBAU) << 32);
-@@ -1318,7 +1323,7 @@
+@@ -1499,7 +1504,7 @@
  	kebab_226_utmrl_rb = rt;
  	printf("KEBAB UFS: readback UTRLBA 0x%llx UTMRBA 0x%llx\n",
  	    (unsigned long long)rl, (unsigned long long)rt);
@@ -51,7 +51,7 @@
  		printf("KEBAB UFS: host did not keep both list bases\n");
  		return EIO;
  	}
-@@ -1897,6 +1902,10 @@
+@@ -2114,6 +2119,10 @@
  		unsigned int col = 0;
  		uint64_t pos = 0;
  		uint64_t print_from = (total > 60000) ? total - 60000 : 0;
@@ -62,7 +62,7 @@
  		for (uint64_t i = 0; i < total; i++) {
  			char c = (char)data[i % data_size];
  			if (c == '\r') {
-@@ -2352,7 +2361,21 @@
+@@ -2844,7 +2853,21 @@
  					kebab_234a = 1;
  				}
  			}
@@ -84,7 +84,7 @@
  	{
  		int cold = 0;
  		if (PE_parse_boot_argn("kebabcold", &cold, sizeof(cold)) && cold != 0) {
-@@ -2363,7 +2386,6 @@
+@@ -2855,7 +2878,6 @@
  			int ring = 0;
  			boolean_t bad = FALSE;
  			if (!kebab_225_have || kebab_225_mode != 2) bad = TRUE;

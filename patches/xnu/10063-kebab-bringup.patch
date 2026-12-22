@@ -49,7 +49,7 @@ new file mode 100644
 index 0000000..5032961
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,2499 @@
+@@ -0,0 +1,3000 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -489,6 +489,7 @@ index 0000000..5032961
 +	utrd->ucdba = (uint32_t)ucd_pa;
 +	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
 +	utrd->resp = (512u / 4) << 16 | (512u / 4);
++	utrd->prdt = (1024u / 4) << 16;        /* PRDT base, even for a no-data command */
 +	if (len) {
 +		uint32_t n = 0;
 +		for (uint32_t done = 0; done < len; done += PRDT_CHUNK, n++) {
@@ -497,7 +498,7 @@ index 0000000..5032961
 +			ucd->prdt[n].addr_hi = (uint32_t)((bounce_pa + done) >> 32);
 +			ucd->prdt[n].dbc = chunk - 1;
 +		}
-+		utrd->prdt = (1024u / 4) << 16 | n;
++		utrd->prdt |= n;
 +	}
 +
 +	/*
@@ -766,6 +767,16 @@ index 0000000..5032961
 +	__asm__ volatile("dsb sy" ::: "memory");
 +	printf("KEBAB UFS: MARK_C barrier done, DBR 0x%x IS 0x%x\n",
 +	    ufs_rd(REG_UTRLDBR), ufs_rd(REG_IS));
++	{
++		uintptr_t sm = ml_io_map((vm_offset_t)0x15000000ULL, 0xd0000);
++		if (sm != 0) {
++			printf("KEBAB UFS: smmu fault scr0 0x%x gfsr 0x%x syn0 0x%x syn1 0x%x\n",
++			    *(volatile uint32_t *)(sm + 0x00),
++			    *(volatile uint32_t *)(sm + 0x48),
++			    *(volatile uint32_t *)(sm + 0x50),
++			    *(volatile uint32_t *)(sm + 0x54));
++		}
++	}
 +	uint64_t deadline;
 +	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
 +	deadline += mach_absolute_time();
@@ -823,6 +834,66 @@ index 0000000..5032961
 +		printf("KEBAB UFS: short/overflow transfer for command 0x%02x\n", cdb[0]);
 +		return EIO;
 +	}
++	return 0;
++}
++
++/*
++ * KEBAB: the reference working path sends a transport NOP OUT before the first
++ * SCSI command.  On the SM8250 the controller's first UTRL fetch after takeover
++ * is the step that still never retires here; keep this command identical to the
++ * reference build (all-zero UCD, same UTRD) and report each step.
++ */
++static int
++ufs_nop_out(void)
++{
++	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
++	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
++	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
++
++	if (ufs_rd(REG_UTRLDBR) || !(ufs_rd(REG_UTRLRSR) & 1) ||
++	    !(ufs_rd(REG_HCE) & 1) || (ufs_rd(REG_IS) & IS_FATAL)) {
++		printf("KEBAB UFS: NOP guard failed DBR 0x%x RSR 0x%x HCE 0x%x IS 0x%x\n",
++		    ufs_rd(REG_UTRLDBR), ufs_rd(REG_UTRLRSR),
++		    ufs_rd(REG_HCE), ufs_rd(REG_IS));
++		return EIO;
++	}
++	bzero(utrd, sizeof(*utrd));
++	bzero(ucd, sizeof(*ucd));              /* NOP OUT: UPIU type 0x00 */
++	utrd->dw0 = 0x10000000u;
++	utrd->dw2 = 0x0f;
++	utrd->ucdba = (uint32_t)ucd_pa;
++	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
++	utrd->resp = (512u / 4) << 16 | (512u / 4);
++	utrd->prdt = (1024u / 4) << 16;
++	dma_sync(DMA_UTRL, sizeof(*utrd), true);
++	dma_sync(DMA_UCD, sizeof(*ucd), true);
++	__asm__ volatile("dsb sy" ::: "memory");
++	printf("KEBAB UFS: NOP_PRE ringing slot 0\n");
++	ufs_wr(REG_UTRLDBR, 1);
++	printf("KEBAB UFS: NOP_WR doorbell write returned, DBR 0x%x\n",
++	    ufs_rd(REG_UTRLDBR));
++	uint64_t deadline;
++	nanoseconds_to_absolutetime(CMD_TIMEOUT_NS, &deadline);
++	deadline += mach_absolute_time();
++	while (ufs_rd(REG_UTRLDBR) & 1) {
++		if (ufs_rd(REG_IS) & IS_FATAL) {
++			printf("KEBAB UFS: NOP fatal host error IS 0x%x\n", ufs_rd(REG_IS));
++			return EIO;
++		}
++		if (mach_absolute_time() >= deadline) {
++			printf("KEBAB UFS: NOP timed out DBR 0x%x IS 0x%x\n",
++			    ufs_rd(REG_UTRLDBR), ufs_rd(REG_IS));
++			return ETIMEDOUT;
++		}
++		delay(1);
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
++	uint32_t status = ufs_rd(REG_IS);
++	ufs_wr(REG_IS, status);
++	dma_sync(DMA_UTRL, sizeof(*utrd), false);
++	dma_sync(DMA_UCD, sizeof(*ucd), false);
++	printf("KEBAB UFS: NOP_DONE dw2 0x%x ocs %u IS 0x%x resp0 0x%x resp6 0x%x\n",
++	    utrd->dw2, utrd->dw2 & 0xf, status, ucd->resp[0], ucd->resp[6]);
 +	return 0;
 +}
 +
@@ -1313,6 +1384,117 @@ index 0000000..5032961
 +	return 0;
 +}
 +
++/*
++ * KEBAB: map the two UFS streams through a bypass context bank, as the working
++ * SM8250 kernel driver (drivers/Sm8250Ufs/SmmuTakeover.h in the OnePlus 8 Pro
++ * port) does.  An S2CR TYPE=BYPASS entry is rejected/flaky on this SMMU; a
++ * TYPE=TRANSLATE entry selecting a context bank with SCTLR=0, CBAR=0x10000 and
++ * CBA2R=1 is what makes the controller's UTRD fetch work.
++ */
++static void
++kebab_ufs_smmu_map(void)
++{
++#define KSM_BASE 0x15000000ULL
++#define KSM_SIZE 0xd0000u
++	uintptr_t s = ml_io_map((vm_offset_t)KSM_BASE, KSM_SIZE);
++	uint32_t id0, id1, id2, streams, banks, pages;
++	uint32_t sids[2] = { 0x0e0u, 0x4e0u };
++	if (s == 0) {
++		printf("KEBAB UFS: smmu cannot map\n");
++		return;
++	}
++	id0 = *(volatile uint32_t *)(s + 0x20);
++	id1 = *(volatile uint32_t *)(s + 0x24);
++	id2 = *(volatile uint32_t *)(s + 0x28);
++	printf("KEBAB UFS: smmu idr0 0x%x idr1 0x%x idr2 0x%x\n", id0, id1, id2);
++	streams = id0 & 0xffu;
++	banks = id1 & 0xffu;
++	pages = 1u << (((id1 >> 28) & 7u) + 1u);
++	if (streams == 0 || streams > 128 || banks < 2 || banks > 128 || pages > 128 ||
++	    (pages + banks) * 4096u > 0xd0000u || (id1 >> 31) != 0 ||
++	    (id2 & (1u << 12)) == 0) {
++		printf("KEBAB UFS: smmu geometry id0 0x%x id1 0x%x id2 0x%x\n",
++		    id0, id1, id2);
++		return;
++	}
++	for (unsigned n = 0; n < 2; n++) {
++		uint32_t sid = sids[n];
++		uint32_t slot = 0xffffffffu;
++		uint32_t bank = 0xffffffffu;
++		uint32_t i;
++		for (i = 0; i < streams; i++) {
++			uint32_t smr = *(volatile uint32_t *)(s + 0x800 + 4 * i);
++			if ((smr & 0x80000000u) != 0 && (smr & 0xffffu) == sid) {
++				slot = i;
++				break;
++			}
++		}
++		if (slot == 0xffffffffu) {
++			for (i = 0; i < streams; i++) {
++				uint32_t smr = *(volatile uint32_t *)(s + 0x800 + 4 * i);
++				if ((smr & 0x80000000u) == 0) {
++					slot = i;
++					break;
++				}
++			}
++		}
++		if (slot == 0xffffffffu) {
++			printf("KEBAB UFS: smmu sid 0x%x no free slot\n", sid);
++			continue;
++		}
++		for (unsigned j = 0; j < banks; j++) {
++			uint32_t cand = banks - 1u - j;
++			int used = 0;
++			for (i = 0; i < streams; i++) {
++				uint32_t s2cr;
++				if (i == slot) {
++					continue;
++				}
++				if ((*(volatile uint32_t *)(s + 0x800 + 4 * i) & 0x80000000u) == 0) {
++					continue;
++				}
++				s2cr = *(volatile uint32_t *)(s + 0xc00 + 4 * i);
++				if (((s2cr >> 16) & 3u) == 0 && (s2cr & 0xffu) == cand) {
++					used = 1;
++					break;
++				}
++			}
++			if (used) {
++				continue;
++			}
++			if ((*(volatile uint32_t *)(s + (pages + cand) * 4096u) & 1u) != 0) {
++				continue;
++			}
++			bank = cand;
++			break;
++		}
++		if (bank == 0xffffffffu) {
++			printf("KEBAB UFS: smmu sid 0x%x no free bank\n", sid);
++			continue;
++		}
++		{
++			uint32_t bsmr = *(volatile uint32_t *)(s + 0x800 + 4 * slot);
++			uint32_t bs2cr = *(volatile uint32_t *)(s + 0xc00 + 4 * slot);
++			*(volatile uint32_t *)(s + (pages + bank) * 4096u) = 0;
++			*(volatile uint32_t *)(s + 0x1800 + 4 * bank) = 1;
++			*(volatile uint32_t *)(s + 0x1000 + 4 * bank) = 0x10000;
++			*(volatile uint32_t *)(s + 0xc00 + 4 * slot) = bank;
++			*(volatile uint32_t *)(s + 0x800 + 4 * slot) = 0x80000000u | sid;
++			__asm__ volatile("dsb sy" ::: "memory");
++			printf("KEBAB UFS: smmu sid 0x%x slot %u bank %u before %08x/%08x after %08x/%08x cbar %x cba2r %x sctlr %x\n",
++			    sid, slot, bank, bsmr, bs2cr,
++			    *(volatile uint32_t *)(s + 0x800 + 4 * slot),
++			    *(volatile uint32_t *)(s + 0xc00 + 4 * slot),
++			    *(volatile uint32_t *)(s + 0x1000 + 4 * bank),
++			    *(volatile uint32_t *)(s + 0x1800 + 4 * bank),
++			    *(volatile uint32_t *)(s + (pages + bank) * 4096u));
++		}
++	}
++	*(volatile uint32_t *)(s + 0x70) = 1;
++	__asm__ volatile("dsb sy" ::: "memory");
++#undef KSM_BASE
++#undef KSM_SIZE
++}
 +static int
 +ufs_take_over_host(void)
 +{
@@ -1381,6 +1563,17 @@ index 0000000..5032961
 +	 * itself ready, which is what the v2 task book flags as the first thing to
 +	 * verify before any doorbell.
 +	 */
++	kebab_ufs_smmu_map();
++	{
++		uint32_t cfg2 = ufs_rd(0xe0);
++		uint32_t ah8 = ufs_rd(0xfc);
++		printf("KEBAB UFS: cfg2 0x%x ah8 0x%x pre-start\n", cfg2, ah8);
++		ufs_wr(0xfc, ah8 | 0x3cu);
++		ufs_wr(0xe0, cfg2 | 0xffu);
++		__asm__ volatile("dsb sy" ::: "memory");
++		printf("KEBAB UFS: cfg2 0x%x ah8 0x%x pre-start after\n",
++		    ufs_rd(0xe0), ufs_rd(0xfc));
++	}
 +	printf("KEBAB UFS: start lists\n");
 +	ufs_wr(REG_UTRLRSR, 1);
 +	if (kebab_225_have && kebab_225_mode == 2) {
@@ -1428,6 +1621,17 @@ index 0000000..5032961
 +		}
 +	}
 +	printf("KEBAB UFS: takeover done\n");
++	kebab_ufs_smmu_map();
++	{
++		uint32_t cfg2 = ufs_rd(0xe0);
++		uint32_t ah8 = ufs_rd(0xfc);
++		printf("KEBAB UFS: cfg2 0x%x ah8 0x%x\n", cfg2, ah8);
++		/* ufs_qcom_link_startup_post_change: clock requests and UTP clock gating. */
++		ufs_wr(0xfc, ah8 | 0x3cu);      /* SYS | ICE | UNIPRO | AUX clk_req */
++		ufs_wr(0xe0, cfg2 | 0xffu);     /* CFG2 UTP clock-gating cells */
++		__asm__ volatile("dsb sy" ::: "memory");
++		printf("KEBAB UFS: cfg2 0x%x ah8 0x%x after\n", ufs_rd(0xe0), ufs_rd(0xfc));
++	}
 +	return 0;
 +}
 +
@@ -1769,6 +1973,20 @@ index 0000000..5032961
 +		printf("KEBAB ICE: %02x 0x%08x\n", i * 4,
 +		    *(volatile uint32_t *)(ice + i * 4));
 +	}
++	{
++		uint32_t iceCtrl = *(volatile uint32_t *)(ice + 0x000);
++		uint32_t iceBist = *(volatile uint32_t *)(ice + 0x070);
++		uint32_t iceBypass = *(volatile uint32_t *)(ice + 0x074);
++		printf("KEBAB ICE: ctrl 0x%x bist 0x%x bypass 0x%x\n",
++		    iceCtrl, iceBist, iceBypass);
++		if ((iceBypass & 0x80000000u) == 0) {
++			*(volatile uint32_t *)(ice + 0x000) = iceCtrl | 1u;
++			__asm__ volatile("dsb sy" ::: "memory");
++			printf("KEBAB ICE: after ctrl 0x%x bypass 0x%x\n",
++			    *(volatile uint32_t *)(ice + 0x000),
++			    *(volatile uint32_t *)(ice + 0x074));
++		}
++	}
 +#undef KEBAB_ICE_BASE
 +}
 +
@@ -2075,6 +2293,274 @@ index 0000000..5032961
 +}
 +
 +/* Read global SMMU status before the first UFS command. */
++/* RPMh command database and RSC helpers for the UFS interconnect vote. */
++#define KEBAB_CMD_DB_BASE 0x80860000ULL
++#define KEBAB_CMD_DB_SIZE 0x20000u
++#define KEBAB_RSC_DRV_BASE 0x18220000ULL
++#define KEBAB_RSC_TCS_OFFSET 0xd00u
++
++typedef struct {
++	uint32_t address;
++	uint16_t levels[16];
++	unsigned int level_count;
++} kebab_rpmh_resource;
++
++typedef struct {
++	uint32_t offset, value;
++} kebab_rpmh_write;
++
++typedef struct {
++	uint32_t tcs_stride, cmd_stride, irq_status, irq_clear, wait_for_cmpl,
++	    control, status, cmd_enable, cmd_msgid, cmd_addr, cmd_data;
++} kebab_rsc_layout;
++
++static uint16_t
++kebab_le16(const uint8_t *p)
++{
++	return (uint16_t)(p[0] | (uint16_t)p[1] << 8);
++}
++
++static uint32_t
++kebab_le32(const uint8_t *p)
++{
++	return (uint32_t)kebab_le16(p) | (uint32_t)kebab_le16(p + 2) << 16;
++}
++
++static int
++kebab_fits(size_t at, size_t length, size_t size)
++{
++	return at <= size && length <= size - at;
++}
++
++static int
++kebab_cmd_db_find(const uint8_t *db, size_t bytes, const char *name,
++    kebab_rpmh_resource *out)
++{
++	char id[8];
++	if (!db || !name || !out || bytes < 144 ||
++	    kebab_le32(db + 4) != 0x0c0330dbu) {
++		return -1;
++	}
++	bzero(id, sizeof(id));
++	for (unsigned int i = 0; i < 8 && name[i]; i++) {
++		id[i] = name[i];
++	}
++	for (unsigned int s = 0; s < 8; s++) {
++		const uint8_t *slave = db + 8 + 16 * s;
++		if (!kebab_le16(slave)) {
++			break;
++		}
++		size_t heads = 144u + kebab_le16(slave + 2);
++		size_t data = 144u + kebab_le16(slave + 4);
++		size_t count = kebab_le16(slave + 6);
++		if (!kebab_fits(heads, count * 24, bytes)) {
++			return -3;
++		}
++		for (size_t e = 0; e < count; e++) {
++			const uint8_t *entry = db + heads + 24 * e;
++			unsigned int same = 1;
++			for (unsigned int i = 0; i < 8 && same; i++) {
++				same = entry[i] == (uint8_t)id[i];
++			}
++			if (!same) {
++				continue;
++			}
++			bzero(out, sizeof(*out));
++			out->address = kebab_le32(entry + 16);
++			size_t length = kebab_le16(entry + 20);
++			size_t at = data + kebab_le16(entry + 22);
++			if (!out->address || !kebab_fits(at, length, bytes)) {
++				return -3;
++			}
++			for (size_t l = 0; l + 1 < length && out->level_count < 16; l += 2) {
++				uint16_t level = kebab_le16(db + at + l);
++				if (out->level_count && !level) {
++					break;
++				}
++				out->levels[out->level_count++] = level;
++			}
++			return 0;
++		}
++	}
++	return -2;
++}
++
++static kebab_rsc_layout
++kebab_rsc_get_layout(uint32_t drv_id)
++{
++	kebab_rsc_layout l;
++	if (((drv_id >> 16) & 0xffu) >= 3) {
++		l.tcs_stride = 672; l.cmd_stride = 24;
++		l.irq_status = 0x04; l.irq_clear = 0x08; l.wait_for_cmpl = 0x20;
++		l.control = 0x24; l.status = 0x28; l.cmd_enable = 0x2c;
++		l.cmd_msgid = 0x34; l.cmd_addr = 0x38; l.cmd_data = 0x3c;
++	} else {
++		l.tcs_stride = 672; l.cmd_stride = 20;
++		l.irq_status = 0x04; l.irq_clear = 0x08; l.wait_for_cmpl = 0x10;
++		l.control = 0x14; l.status = 0x18; l.cmd_enable = 0x1c;
++		l.cmd_msgid = 0x30; l.cmd_addr = 0x34; l.cmd_data = 0x38;
++	}
++	return l;
++}
++
++static unsigned int
++kebab_rpmh_active_request(const kebab_rsc_layout *l, unsigned int tcs,
++    const uint32_t *addresses, const uint32_t *values, unsigned int count,
++    kebab_rpmh_write *w, unsigned int capacity)
++{
++	uint32_t base = l->tcs_stride * tcs;
++	unsigned int n = 0;
++	if (!count || count > 4 || capacity < 3 * count + 6) {
++		return 0;
++	}
++	w[n++] = (kebab_rpmh_write){base + l->control, 0};
++	w[n++] = (kebab_rpmh_write){l->irq_clear, 1u << tcs};
++	for (unsigned int c = 0; c < count; c++) {
++		uint32_t cmd = base + l->cmd_stride * c;
++		w[n++] = (kebab_rpmh_write){cmd + l->cmd_msgid, 8u | 1u << 8 | 1u << 16};
++		w[n++] = (kebab_rpmh_write){cmd + l->cmd_addr, addresses[c]};
++		w[n++] = (kebab_rpmh_write){cmd + l->cmd_data, values[c]};
++	}
++	uint32_t mask = (1u << count) - 1u;
++	w[n++] = (kebab_rpmh_write){base + l->wait_for_cmpl, mask};
++	w[n++] = (kebab_rpmh_write){base + l->cmd_enable, mask};
++	w[n++] = (kebab_rpmh_write){base + l->control, 1u << 16};
++	w[n++] = (kebab_rpmh_write){base + l->control, (1u << 16) | (1u << 24)};
++	return n;
++}
++
++static unsigned int
++kebab_rpmh_finish(const kebab_rsc_layout *l, unsigned int tcs,
++    kebab_rpmh_write *w, unsigned int capacity)
++{
++	uint32_t base = l->tcs_stride * tcs;
++	if (capacity < 3) {
++		return 0;
++	}
++	w[0] = (kebab_rpmh_write){l->irq_clear, 1u << tcs};
++	w[1] = (kebab_rpmh_write){base + l->control, 0};
++	w[2] = (kebab_rpmh_write){base + l->cmd_enable, 0};
++	return 3;
++}
++
++static int
++kebab_bcm_vote(void)
++{
++	static const char * const names[] = {
++		"SN7", "SN0", "SH0", "MC0", "ACV", "SN11"
++	};
++	uintptr_t db = ml_io_map((vm_offset_t)KEBAB_CMD_DB_BASE, KEBAB_CMD_DB_SIZE);
++	uintptr_t rsc = ml_io_map((vm_offset_t)KEBAB_RSC_DRV_BASE, 0x10000);
++	unsigned int tcs = 0;
++	int chosen = 0;
++	kebab_rsc_layout layout;
++
++	if (db == 0 || rsc == 0) {
++		printf("KEBAB BCM: cannot map cmd-db %p rsc %p\n", (void *)db, (void *)rsc);
++		return EIO;
++	}
++	uint32_t magic = kebab_le32((const uint8_t *)db + 4);
++	uint32_t drv_id = *(volatile uint32_t *)rsc;
++	layout = kebab_rsc_get_layout(drv_id);
++	printf("KEBAB BCM: cmd-db magic 0x%x drv_id 0x%x ver %u.%u\n",
++	    magic, drv_id, (drv_id >> 16) & 0xffu, (drv_id >> 8) & 0xffu);
++	printf("KEBAB BCM: layout stride %u cmd 0x%x wait 0x%x ctrl 0x%x stat 0x%x\n",
++	    layout.tcs_stride, layout.cmd_stride, layout.wait_for_cmpl,
++	    layout.control, layout.status);
++	printf("KEBAB BCM: irqen 0x%x irqstat 0x%x\n",
++	    *(volatile uint32_t *)(rsc + KEBAB_RSC_TCS_OFFSET),
++	    *(volatile uint32_t *)(rsc + KEBAB_RSC_TCS_OFFSET + layout.irq_status));
++	for (unsigned int t = 0; t < 2; t++) {
++		uintptr_t b = rsc + KEBAB_RSC_TCS_OFFSET + layout.tcs_stride * t;
++		uint32_t ctrl = *(volatile uint32_t *)(b + layout.control);
++		uint32_t stat = *(volatile uint32_t *)(b + layout.status);
++		uint32_t cmen = *(volatile uint32_t *)(b + layout.cmd_enable);
++		printf("KEBAB BCM: tcs%u ctrl 0x%x status 0x%x cmden 0x%x\n",
++		    t, ctrl, stat, cmen);
++		if (!chosen && stat != 0 && cmen == 0 &&
++		    (ctrl & ((1u << 24) | (1u << 16))) == 0) {
++			chosen = 1;
++			tcs = t;
++		}
++	}
++	if (!chosen) {
++		for (unsigned int t = 0; t < 2; t++) {
++			uintptr_t b = rsc + KEBAB_RSC_TCS_OFFSET + layout.tcs_stride * t;
++			if (*(volatile uint32_t *)(b + layout.status) != 0 &&
++			    *(volatile uint32_t *)(b + layout.cmd_enable) == 0) {
++				chosen = 1;
++				tcs = t;
++				break;
++			}
++		}
++	}
++	if (!chosen) {
++		printf("KEBAB BCM: no idle TCS\n");
++		return 0;
++	}
++	printf("KEBAB BCM: using tcs%u\n", tcs);
++	*(volatile uint32_t *)(rsc + KEBAB_RSC_TCS_OFFSET) = 0x7u;
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	for (unsigned int n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
++		kebab_rpmh_resource res;
++		int rc = kebab_cmd_db_find((const uint8_t *)db, KEBAB_CMD_DB_SIZE,
++		    names[n], &res);
++		if (rc != 0) {
++			printf("KEBAB BCM: %s missing rc %d\n", names[n], rc);
++			continue;
++		}
++		uint32_t vote = 0x3fffu;
++		uint32_t value = 0x60000000u | (vote << 14) | vote;
++		printf("KEBAB BCM: %s addr 0x%x levels %u [%x %x %x] vote 0x%x value 0x%x\n",
++		    names[n], res.address, res.level_count, res.levels[0],
++		    res.levels[1], res.levels[2], vote, value);
++		uintptr_t cbase = rsc + KEBAB_RSC_TCS_OFFSET + layout.tcs_stride * tcs;
++		uint32_t c0 = *(volatile uint32_t *)(cbase + layout.control);
++		*(volatile uint32_t *)(cbase + layout.control) = c0 & ~(1u << 24);
++		__asm__ volatile("dsb sy" ::: "memory");
++		uint32_t c1 = *(volatile uint32_t *)(cbase + layout.control);
++		*(volatile uint32_t *)(cbase + layout.control) = c1 & ~(1u << 16);
++		__asm__ volatile("dsb sy" ::: "memory");
++		printf("KEBAB BCM: %s prectrl 0x%x -> 0x%x\n", names[n], c0, c1);
++		kebab_rpmh_write writes[16];
++		uint32_t addresses[1] = { res.address };
++		uint32_t values[1] = { value };
++		unsigned int count = kebab_rpmh_active_request(&layout, tcs,
++		    addresses, values, 1, writes, 16);
++		if (count == 0) {
++			printf("KEBAB BCM: %s active_request failed\n", names[n]);
++			continue;
++		}
++		for (unsigned int i = 0; i < count; i++) {
++			*(volatile uint32_t *)(rsc + KEBAB_RSC_TCS_OFFSET + writes[i].offset) = writes[i].value;
++		}
++		__asm__ volatile("dsb sy" ::: "memory");
++		int done = 0;
++		for (unsigned int i = 0; i < 10000; i++) {
++			if (*(volatile uint32_t *)(rsc + KEBAB_RSC_TCS_OFFSET + layout.irq_status) & (1u << tcs)) {
++				done = 1;
++				break;
++			}
++			delay(1);
++		}
++		uint32_t c2 = *(volatile uint32_t *)(cbase + layout.control);
++		*(volatile uint32_t *)(cbase + layout.control) = c2 & ~(1u << 24);
++		__asm__ volatile("dsb sy" ::: "memory");
++		c2 = *(volatile uint32_t *)(cbase + layout.control);
++		*(volatile uint32_t *)(cbase + layout.control) = c2 & ~(1u << 16);
++		__asm__ volatile("dsb sy" ::: "memory");
++		*(volatile uint32_t *)(cbase + layout.cmd_enable) = 0;
++		*(volatile uint32_t *)(rsc + KEBAB_RSC_TCS_OFFSET + layout.irq_clear) = 1u << tcs;
++		__asm__ volatile("dsb sy" ::: "memory");
++		printf("KEBAB BCM: %s done %d ctrl 0x%x status 0x%x\n", names[n], done,
++		    *(volatile uint32_t *)(cbase + layout.control),
++		    *(volatile uint32_t *)(cbase + layout.status));
++	}
++	return 0;
++}
++
++
 +static void
 +kebab_smmu_probe(void)
 +{
@@ -2246,6 +2732,12 @@ index 0000000..5032961
 +	 * address enforcement.  221 could not allocate below 4 GiB at all (the VM
 +	 * manages nothing there), so the diagnostic needs the ordinary window.
 +	 */
++	{
++		int w = 0;
++		if (PE_parse_boot_argn("kebab233a", &w, sizeof(w)) && w != 0) {
++			kebab_233a = 1;
++		}
++	}
 +	uint64_t dma_raw_pa = 0, dma_slide = 0;
 +	if (kebab_233a) {
 +		/*
@@ -2415,6 +2907,15 @@ index 0000000..5032961
 +		return ENXIO;
 +	}
 +	if (!error) {
++		{
++			int bcm = 0;
++			if (PE_parse_boot_argn("kebabbcm", &bcm, sizeof(bcm)) && bcm != 0) {
++				error = kebab_bcm_vote();
++			}
++		}
++		if (!kebab_224_have) {
++			error = ufs_nop_out();
++		}
 +		static const uint8_t tur[6] = { 0x00 };
 +		/*
 +		 * Task 224-r2: diagnostic modes submit exactly one slot 0 TUR and then

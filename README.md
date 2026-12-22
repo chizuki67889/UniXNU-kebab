@@ -23,24 +23,26 @@ One branch builds the iPadOS 17 profile; `--os 17` picks it.
 | `docs/patches/` | Firmware and framework patches; `xnu-history/` keeps the earlier bring-up patch series |
 | `unixnu.lock` | Source pins written by `unixnu fetch` |
 
-## Status (2026-12-20)
+## Status (2026-12-22)
 
 Tested on a KB2000 (12+256, unlocked). Hardware observations are in
 `porting.toml`, the device record page and `docs/bring-up.md`.
 
 | Area | State |
 | --- | --- |
-| Firmware, boot menu, payload volume, DarwinBoot | verified on hardware; the boot image carries the handset live device tree as its firmware FDT (staged by the firmware preflight from `.cache/firmware/live.dtb`), while the format-2 board DTS feeds the ADT only |
-| UEFI UFS stack | `QcomUfsDxe` + EDK2 `UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe` in `uefi-kebab` `b271003`; vendor `UFSDxe` removed. On 2026-12-20 the stack installs, binds and reaches platform callback phase 2 (PreLinkStartup), then `DME_LINKSTARTUP` returns UIC result `0x1` (FAILURE) while HCS already reports DP. A `SkipLinkStartup=TRUE` build adopts the existing link and drops to 900E in the UEFI stage (likely the first UTRL doorbell); the stack has not read UFS yet |
-| Kernel build | `scripts/package.sh` builds it with upstream UniXNU `f10b5e9`; the `package` workflow runs the same command on a macOS runner and needs the proprietary inputs under `.cache/firmware` |
+| Firmware, boot menu, payload volume, DarwinBoot | verified on hardware; the boot image carries the handset live device tree as its firmware FDT (staged by the firmware preflight from `.cache/firmware/live.dtb`), while the format-2 board DTS feeds the ADT only. The 2026-12-22 synced firmware builds as FD `c482a4ca...`; that FD has not been re-flashed yet |
+| UEFI UFS stack | removed from the kebab DSC/FDF in `uefi-kebab` `a707a02`; `QcomUfsDxe` remains source-only and the vendor `UFSDxe` stays disabled. The open-source stack installed and bound through platform callback phase 2 but failed because `DME_LINKSTARTUP` returned UIC result `0x1` (FAILURE) while HCS reported DP; a `SkipLinkStartup=TRUE` build dropped to 900E in the UEFI stage. The kernel driver now owns UFS |
+| Kernel build | `scripts/package.sh` builds it with upstream UniXNU `484b8a6`; the `package` workflow runs the same command on a macOS runner and needs the proprietary inputs under `.cache/firmware`. The firmware edk2 feed is pinned by `feeds.toml` to `mu_basecore` `e6a6ed8`, matching Mu-Silicium `96d84de` |
 | UFS PHY, link and host | up: `KebabUfsClockDxe` runs the vendor QMP v4 sequence in firmware and reports `pcs raw 1 ready 1 at 0 ms`; the host reads `HCS` with `utrlrdy`, `utmrrdy`, `uicrdy` and DP set. UIC `DME_LINKSTARTUP` completes `UCCS` but returns `UCMDARG2[7:0] = 0x1` (control-command FAILURE), which the earlier `IS 0x0` note missed; the current normal path installs the UTRL list and leaves the task-management base alone |
-| First UFS command | blocked: the first UTRL doorbell's descriptor fetch wedges the interconnect (`0x05C6/0x900E`). The UEFI UFS stack fails at that command too after adopting the link (2026-12-20); the XNU normal path still ends at `KEBAB UFS: MARK_PRE ringing slot 0` -> 900E. The known upstream gap is the `ufs-ddr` interconnect vote (`icc_set_bw`) in `ufs_qcom_icc_init()` |
-| BSD init and root | the old-fw kernel reaches `bsd_init` and `mountroot`; `IOFindBSDRoot` waits for the root device, which is the blocked UFS command above. The 2026-12-19 upstream-sync kernel (`2d093b3c`) reached `bsd_init` and `vfs_mountroot` when no doorbell was attempted; the mountroot loop reports `root unavailable: 22` and `cannot mount root, error = 19`, with no panic visible. The current normal-UFS image (`251b7a17`) stops at `MARK_PRE` -> 900E before mountroot |
+| First UFS command | the 2026-12-21 kernel images install both SMMU bypass banks (`0x0e0`->bank 73, `0x4e0`->bank 72; `CBAR=0x10000`, `CBA2R=1`, `SCTLR=0`), enable CFG2/AH8 clk_req and see ICE already bypassed (`0x80000000`). The first doorbell store now retires (`MARK_WR`), but the controller never clears `UTRLDBR` (`DBR=0x1`) and SMMU records no fault (`gfsr=0`). `SMMU IDR2=0x5111` reports 36-bit address widths. NOP OUT as the first command still fails the same way |
+| Interconnect vote | the kernel RPMh BCM path is implemented (`cmd-db` `0x80860000`, apps RSC drv-2 `0x18220000`, TCS offset `0xd00`). The first test decoded the database and found `SN7`, then stalled on the TCS write. The safer TCS0/TCS1 idle selection, ordered trigger and completion poll are in the tree but were not hardware-tested before this commit |
+| BSD init and root | the old-fw kernel reaches `bsd_init` and `mountroot`; `IOFindBSDRoot` waits for the root device, which is the blocked UFS command above. The 2026-12-19 upstream-sync kernel (`2d093b3c`) reached `bsd_init` and `vfs_mountroot` when no doorbell was attempted; the mountroot loop reports `root unavailable: 22` and `cannot mount root, error = 19`, with no panic visible. The current UFS path is blocked at the first descriptor fetch |
 | Display, touch, GPU, Wi-Fi | not started; the defconfig keeps those drivers off |
 
 Directions already ruled out on hardware, with the images that show it, are
 listed in `docs/bring-up.md`: kernel-side `REG_UFS_CFG1` writes, `phy+0x0d80`
-reads, UIC DME commands, DMA-window placement and the SMMU stream detach.
+reads, UIC DME commands, the SMMU stream detach, high/low DMA placement as the
+primary cause, and NOP-first ordering.
 
 ## Device tree and ADT
 
@@ -110,13 +112,13 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-k
 - **Boot image:** the 2026-12-19 upstream-sync build (`boot.img` sha256
   `f42cf528...`, kernel `2d093b3c...`) with the live DTB reaches the UniXNU menu
   and its xnu entry reaches `bsd_init`/`vfs_mountroot` when no UTRL doorbell is
-  attempted; it is the current safe fallback on `boot_a`. The 2026-12-20
-  diagnostics (`fwlogstop-60a05d38...`, `ufsdiag-42c156ba...`) boot the menu
-  and stop on the firmware log; `adoptlink-c941e2b5...` drops to 900E in the
-  UEFI stage. The normal kernel image `f40dfe76...`
-  still stops at `KEBAB UFS: MARK_PRE ringing slot 0` -> 900E. The same source
-  with the minimal format-2 DTB, and the Mu-Silicium kebab tree, return to
-  fastboot (see `docs/bring-up.md`).
+  attempted; it is the safe fallback. The latest hardware image is
+  `analysis/kerneltest8-bcm-2ec74189-boot.img` (kernel `dc13210b...`, firmware
+  FD `b928759e...`), which stalled in the first RPMh BCM vote. Earlier
+  2026-12-21 images identified the SMMU mapping and CFG2/AH8 changes and proved
+  that NOP-first still does not clear the doorbell; the details are in
+  `docs/bring-up.md`. `fastboot boot` is rejected by ABL, so images are flashed
+  to `boot_a`.
 - Outputs land under `out/kebab/<profile>/<config>/` of the UniXNU checkout:
   `boot/boot.img`, `payload/payload.img`, `kernel/kernel.macho` and
   `package.manifest.json`.
@@ -130,19 +132,24 @@ everything and finishes in a few minutes. The repository carries the official
 `UNIXNU_UNIQUE_CHIP_ID` secret) and the official `Porting record` check, which
 runs on push and pull request.
 
-The build checkout is upstream UniXNU `main` (`f10b5e9`, synced 2026-12-20) with
+The build checkout is upstream UniXNU `main` (`484b8a6`, synced 2026-12-22) with
 the components it pins (ArmCpu `13a27d44`, ArmDTPlatform `e8bd8d5`, DarwinBoot
-`28bf7ae`, XnuPrelink `53ff597`); `uefi-kebab` is `b271003` (Mu-Silicium upstream
-main `08e225d` merged, plus `QcomUfsDxe` and the EDK2 UFS stack). The local
-framework fork `chizuki67889/UniXNU` is at `389c87d` and also carries the Linux
-host build fixes (`UNIXNU_XCRUN`, `UNIXNU_TCSH` and the v2 `--dtb` argument).
+`28bf7ae`, XnuPrelink `c9082c9`, AppleKeyStoreState `f08daac`); `uefi-kebab` is
+`a707a02` (Mu-Silicium upstream `96d84de` merged, plus the kernel-UFS path,
+SMMU bypass banks, and the UEFI UFS stack removed). The local framework fork
+`chizuki67889/UniXNU` is at `745b26d` and also carries the Linux host build fixes
+(`UNIXNU_XCRUN`, `UNIXNU_TCSH` and the v2 `--dtb` argument).
 `scripts/package.sh` is the upstream `templates/package.sh` unchanged. Two
 patches in [`docs/patches/`](docs/patches/) are applied on top:
 `darwinboot-kebab.patch`, rebased to DarwinBoot `28bf7ae` and applied by the
 firmware preflight to the component, and `unixnu-bootimg-dtb.patch`, rebased to
-upstream main `f10b5e9` and applied by hand to the UniXNU checkout because
+upstream main `484b8a6` and applied by hand to the UniXNU checkout because
 upstream main only appends the device tree to the kernel while the OnePlus 8T
-ABL requires the header dtb field. The board's XNU series also carries
+ABL requires the header dtb field. The board's `[firmware]` patch is
+`mu-basecore-kebab.patch`, rebased to `mu_basecore` `e6a6ed8`; the device
+`feeds.toml` overrides the framework's older `edk2` source to that commit so
+the firmware and Mu-Silicium's `Common/Mu` submodule match. The board's XNU
+series also carries
 `patches/xnu/10063-kebab-ufs-normal.patch` for the normal UTRL path.
 See the [packaging script](https://unixnu.com/porting/packaging) page for the
 fixed steps and the `board.toml` keys.
@@ -186,19 +193,28 @@ every image and measurement. The short version:
   `DME_GET`/`DME_SET` wedge the controller. `KebabUfsClockDxe` in `uefi-kebab`
   runs `ufs_qcom_power_up_sequence()` instead, and that is what brought the
   link up.
-- The firmware's `ArmSmmuDetach()` covers every stream except the display ones,
-  so the UFS stream ids `0x0e0` and `0x4e0` are re-opened as bypass.
-- The firmware fork builds the EDK2 UFS stack (`QcomUfsDxe` +
-  `UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe`) and removes the vendor `UFSDxe`
-  that failed at entry. On 2026-12-20 the stack installed and bound through
-  platform callback phase 2, then `DME_LINKSTARTUP` returned UIC result `0x1`
-  (FAILURE) while HCS reported DP; a build that sets `SkipLinkStartup=TRUE` to
-  adopt the existing link dropped to 900E in the UEFI stage, so the stack has
-  not read UFS. The normal UTRL kernel path still ends at `MARK_PRE` -> 900E.
-- What remains is the data path. The known upstream difference is the `ufs-ddr`
-  interconnect vote (`icc_set_bw`), cast through RPMh; the UEFI stack's failure
-  at the first UTRL command after adopting the link is the next thing to
-  isolate before or together with that vote.
+- The firmware's `ArmSmmuDetach()` covers every stream except the display ones.
+  `KebabUfsClockDxe` therefore opens the UFS stream IDs `0x0e0` and `0x4e0`
+  through unused bypass context banks instead of `S2CR TYPE=BYPASS`, and the
+  kernel writes the same mapping again before the first doorbell.
+- The firmware no longer builds the EDK2 UFS stack or `QcomUfsDxe`; the adapter
+  source stays for reference and the vendor `UFSDxe` stays disabled. The
+  open-source stack had installed and bound through platform callback phase 2,
+  then failed at `DME_LINKSTARTUP` (`UCMDARG2` result `0x1` while HCS reported
+  DP); a `SkipLinkStartup=TRUE` build dropped to 900E in the UEFI stage. The
+  kernel driver now owns the controller.
+- The kernel path checks the SMMU as a real 36-bit bypass (`SMMU IDR2=0x5111`)
+  and records no SMMU fault. The first doorbell store retires after the bypass
+  mapping, but the controller never clears `UTRLDBR` (`DBR=0x1`), and SMMU,
+  ICE, CFG2/AH8 clock requests and GCC branches all read back ready. NOP OUT as
+  the first command still fails the same way. The next data-path layer is the
+  `ufs-ddr` interconnect vote, now implemented through RPMh in the kernel; the
+  first hardware attempt reached the `SN7` BCM entry and stalled on the TCS
+  write, so the safer TCS selection/trigger version remains to be tested.
+- The low-DMA diagnostic (`kebab233a`) now activates correctly after a
+  boot-arg parse fix, but its device-mapped window still hits the known
+  `bzero`/`dc zva` fault and is not needed on this SMMU, whose 36-bit width
+  accepts the ordinary kernel DMA address.
 
 ## License
 

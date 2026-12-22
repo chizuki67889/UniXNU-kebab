@@ -3204,3 +3204,90 @@ configuration, OS profile), and a full native build
 `0d936747...`, payload `a117ffa1...`). `kernel.macho` stayed
 `ef7154c3...`, so the component bumps did not change the linked kernel. The
 image was not flashed.
+
+## 2026-12-21/22 — kernel UFS path, SMMU bypass banks and RPMh BCM vote
+
+The 2026-12-20/21 flash cycle separated the data-path layers. The observations
+below are from the handset unless marked otherwise.
+
+* **SMMU bypass context banks made the doorbell store retire.** The first
+  kernel image with `KebabUfsClockDxe`'s bypass context bank mapping
+  (`analysis/kerneltest-d2010e3f-boot.img`, firmware FD `233f960a...`, kernel
+  `ef7154c3...`) reached `KEBAB UFS: MARK_WR doorbell write and barrier
+  returned`. Before that, the doorbell store itself never returned. The
+  controller still did not clear `UTRLDBR` (`DBR=0x1`), so the descriptor fetch
+  remained the block.
+* **UEFI stack removal and the UTRD PRDT base.** `kerneltest2` (firmware
+  `b928759e...`, kernel `a429642f...`) removed `QcomUfsDxe`,
+  `UfsPassThruDxe`, `ScsiBusDxe` and `ScsiDiskDxe` from the kebab DSC/FDF and
+  set the UTRD `DW7` PRDT base (`0x01000000`) even for a zero-length command.
+  It showed the same `MARK_DBR` / `MARK_B` / `MARK_C` values (DBR 1, IS 0)
+  and then stopped.
+* **Kernel-side SMMU mapping.** `kerneltest3` (`17acc171...`, kernel
+  `cc0567d6...`) mapped the two streams itself after takeover. The kernel log
+  showed `0xe0` slot 2 -> bank 73 and `0x4e0` slot 3 -> bank 72 with
+  `CBAR=0x10000`, `CBA2R=1`, `SCTLR=0`, and `SMMU IDR2=0x5111` (36-bit address
+  widths). The doorbell store retired, DBR stayed 1, and the kernel recorded
+  no SMMU fault (`gfsr=0`, `syn0=0`, `syn1=0`).
+* **Clock requests, ICE and ordering.** `kerneltest4` (`ccd4713d...`, kernel
+  `ed1554e5...`) enabled CFG2 (`0x30f1130f` -> `0x30f113ff`) and AH8
+  (`0x0` -> `0x3c`) and booted with `kebabgcc=1`; the GCC branch readbacks were
+  already `0x221`/`0x1` and the roots reported `0x2`. `kerneltest5`
+  (`f6cf30fa...`, kernel `fbdb93dc...`) confirmed ICE `bypass=0x80000000`,
+  `ctrl=0`, `bist=0`; the SMMU fault registers still read zero after the
+  doorbell. `kerneltest6b` (`79b3cafb...`, kernel `63cd24d1...`) moved the
+  SMMU mapping and CFG2/AH8 writes before `start lists` and kept the ordinary
+  high DMA address; the result was unchanged (`DBR=0x1`).
+* **Low-DMA diagnostic.** The `kebab233a` boot arg had been parsed after the
+  DMA allocation, so earlier low-window tests never actually ran. After moving
+  the parse, `kerneltest6` (`dee0e434...`, kernel `63cd24d1...`) entered the
+  firmware-reserved `0x94000000` window, but the device-mapped window hit the
+  known `bzero()`/`dc zva` data abort before the first command. `IDR2=0x5111`
+  confirms the SMMU accepts 36-bit addresses, so the low window is unnecessary
+  for the current failure.
+* **NOP-first.** `kerneltest7b-val` (`ab3c4e07...`, kernel `0ecc9329...`) sent
+  an all-zero UCD transport NOP OUT before the first TUR. `NOP_PRE` and
+  `NOP_WR` printed, the store returned, and `DBR` was still `0x1`; the
+  controller fetch is not tied to the command UPIU type.
+* **RPMh BCM vote, first attempt.** `kerneltest8-bcm` (`2ec74189...`, kernel
+  `dc13210b...`) read the command database (`cmd-db` `0x80860000`, magic
+  `0x0c0330db`), mapped the apps RSC at `0x18220000` (drv-2), and sent the
+  `ufs-ddr` BCM vote. The log reached
+  `KEBAB BCM: SN7 addr ... levels 4 [...]` and then stopped before the
+  `SN7 vote ...` line. The TCS readback before the write showed `control
+  0x01000000`; the exact TCS trigger/busy handling and whether the vote itself
+  can complete are still open. The kernel was changed to read both TCS0 and
+  TCS1, choose an idle TCS, clear `TRIGGER` then `AMC ENABLE` in the
+  U-Boot/Linux order, and poll `IRQ_STATUS`; that build was interrupted before
+  it was finished, so the revised sequence had not been flashed at the time of
+  this commit.
+* **Image state.** The last flashed image at this commit is
+  `analysis/kerneltest8-bcm-2ec74189-boot.img`. The safe fallback remains
+  `analysis/fallback-new-upstream-f42cf528-boot.img`.
+
+## 2026-12-22 — upstream sync, firmware and record refresh
+
+Upstream was merged before the progress commit:
+
+* `UniXNU` merged upstream `484b8a6` as `745b26d`. The merged gitlinks carry
+  `XnuPrelink` `c9082c97`, `AppleKeyStoreState` `f08daaa` and the component
+  pins recorded in `components.toml`; the local fork's Linux host build fixes
+  remain. `docs/patches/unixnu-bootimg-dtb.patch` still applies to upstream
+  `484b8a6`, and `darwinboot-kebab.patch` still applies to DarwinBoot
+  `28bf7ae`.
+* `Mu-Silicium` (`uefi-kebab`) merged upstream `96d84de` and committed
+  `a707a02`: the UEFI UFS stack is removed from the kebab DSC/FDF,
+  `KebabUfsClockDxe` uses SMMU bypass context banks, and
+  `Resources/MuPatches/mu-basecore-kebab.patch` was rebased. The UEFI
+  diagnostics for the removed stack were dropped from the patch, and the
+  Event.c group-event hunk is now upstream, leaving the ExitBootServices
+  notification guard. The synced firmware builds as FD `c482a4ca...`; since
+  this host lacks `libuuid-devel`, the host BaseTools build needed the UUID
+  headers from a locally extracted RPM (the source and patch are unchanged).
+* The new Mu-Silicium `Common/Mu` needs the `DeviceStateLib` definitions from
+  newer Mu_Basecore, while the framework `edk2` feed still pinned
+  `cfb93724`; the first firmware build failed in
+  `ColorBarDisplayDeviceStateLib.c` on missing
+  `DEVICE_STATE_PLATFORM_MODE_8/9/10`. The device `feeds.toml` and
+  `unixnu.lock` now override the `edk2` source to Mu_Basecore `e6a6ed8`
+  (release/202608), and the firmware build succeeds with that feed.

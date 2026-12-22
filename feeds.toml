@@ -3,6 +3,24 @@
 # picked up automatically, and shared SoC support is pinned here.
 
 [[source]]
+# Mu-Silicium 96d84de's Common/Mu and Mu_Basecore submodule expect the
+# DeviceStateLib definitions added after the framework's older edk2 pin.
+# Override the framework's edk2 source so the firmware and its submodules
+# come from the same release/202608 commit.
+name = "edk2"
+kind = "refer"
+git = "https://github.com/microsoft/mu_basecore.git"
+ref = "release/202608"
+commit = "e6a6ed8c952a8562f220365c5a45259b2b105657"
+submodules = [
+  "MdePkg/Library/BaseFdtLib/libfdt",
+  "MdePkg/Library/MipiSysTLib/mipisyst",
+  "BaseTools/Source/C/BrotliCompress/brotli",
+  "MdeModulePkg/Library/BrotliCustomDecompressLib/brotli",
+  "SecurityPkg/DeviceSecurity/SpdmLib/libspdm",
+]
+
+[[source]]
 name = "sm8250"
 kind = "soc"
 git = "https://github.com/chizuki67889/UniXNU-sm8250-common"
