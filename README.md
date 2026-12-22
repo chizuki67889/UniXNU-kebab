@@ -30,12 +30,12 @@ Tested on a KB2000 (12+256, unlocked). Hardware observations are in
 
 | Area | State |
 | --- | --- |
-| Firmware, boot menu, payload volume, DarwinBoot | verified on hardware; the boot image carries the handset live device tree as its firmware FDT (staged by the firmware preflight from `.cache/firmware/live.dtb`), while the format-2 board DTS feeds the ADT only. The 2026-12-22 synced firmware builds as FD `c482a4ca...`; that FD has not been re-flashed yet |
+| Firmware, boot menu, payload volume, DarwinBoot | verified on hardware; the boot image carries the handset live device tree as its firmware FDT (staged by the firmware preflight from `.cache/firmware/live.dtb`), while the format-2 board DTS feeds the ADT only. The 2026-12-22 synced firmware builds as FD `c482a4ca...`; that FD was flashed with `kerneltest10` and reaches the kernel log |
 | UEFI UFS stack | removed from the kebab DSC/FDF in `uefi-kebab` `a707a02`; `QcomUfsDxe` remains source-only and the vendor `UFSDxe` stays disabled. The open-source stack installed and bound through platform callback phase 2 but failed because `DME_LINKSTARTUP` returned UIC result `0x1` (FAILURE) while HCS reported DP; a `SkipLinkStartup=TRUE` build dropped to 900E in the UEFI stage. The kernel driver now owns UFS |
 | Kernel build | `scripts/package.sh` builds it with upstream UniXNU `484b8a6`; the `package` workflow runs the same command on a macOS runner and needs the proprietary inputs under `.cache/firmware`. The firmware edk2 feed is pinned by `feeds.toml` to `mu_basecore` `e6a6ed8`, matching Mu-Silicium `96d84de` |
 | UFS PHY, link and host | up: `KebabUfsClockDxe` runs the vendor QMP v4 sequence in firmware and reports `pcs raw 1 ready 1 at 0 ms`; the host reads `HCS` with `utrlrdy`, `utmrrdy`, `uicrdy` and DP set. UIC `DME_LINKSTARTUP` completes `UCCS` but returns `UCMDARG2[7:0] = 0x1` (control-command FAILURE), which the earlier `IS 0x0` note missed; the current normal path installs the UTRL list and leaves the task-management base alone |
-| First UFS command | the 2026-12-21 kernel images install both SMMU bypass banks (`0x0e0`->bank 73, `0x4e0`->bank 72; `CBAR=0x10000`, `CBA2R=1`, `SCTLR=0`), enable CFG2/AH8 clk_req and see ICE already bypassed (`0x80000000`). The first doorbell store now retires (`MARK_WR`), but the controller never clears `UTRLDBR` (`DBR=0x1`) and SMMU records no fault (`gfsr=0`). `SMMU IDR2=0x5111` reports 36-bit address widths. NOP OUT as the first command still fails the same way |
-| Interconnect vote | the kernel RPMh BCM path is implemented (`cmd-db` `0x80860000`, apps RSC drv-2 `0x18220000`, TCS offset `0xd00`). The first test decoded the database and found `SN7`, then stalled on the TCS write. The safer TCS0/TCS1 idle selection, ordered trigger and completion poll are in the tree but were not hardware-tested before this commit |
+| First UFS command | the 2026-12-21 kernel images install both SMMU bypass banks (`0x0e0`->bank 73, `0x4e0`->bank 72; `CBAR=0x10000`, `CBA2R=1`, `SCTLR=0`), enable CFG2/AH8 clk_req and see ICE already bypassed (`0x80000000`). The first doorbell store now retires (`MARK_WR`), but the controller never clears `UTRLDBR` (`DBR=0x1`) and SMMU records no fault (`gfsr=0`). `SMMU IDR2=0x5111` reports 36-bit address widths. NOP OUT as the first command still fails the same way; `kerneltest10` completed all six BCM votes and still ended at `NOP_WR ... DBR 0x1` with no `NOP_DONE` or timeout |
+| Interconnect vote | TCS1 works. TCS0 is the firmware's busy path (`ctrl 0x1010000`, `cmden 0x3`); TCS1 (`ctrl 0x10000`, `status 0x1`, `cmden 0x0`) was selected. With `IRQ_ENABLE` left untouched, `SN7`/`SN0`/`SH0`/`MC0`/`ACV`/`SN11` all completed (`done 1 cmdst 0x10101 status 0x1`). The next Linux differences are the `cpu-ufs` path BCMs `SH4`/`CN0` and the ACV enable-mask encoding |
 | BSD init and root | the old-fw kernel reaches `bsd_init` and `mountroot`; `IOFindBSDRoot` waits for the root device, which is the blocked UFS command above. The 2026-12-19 upstream-sync kernel (`2d093b3c`) reached `bsd_init` and `vfs_mountroot` when no doorbell was attempted; the mountroot loop reports `root unavailable: 22` and `cannot mount root, error = 19`, with no panic visible. The current UFS path is blocked at the first descriptor fetch |
 | Display, touch, GPU, Wi-Fi | not started; the defconfig keeps those drivers off |
 
@@ -113,12 +113,12 @@ UNIXNU_UNIQUE_CHIP_ID=<8 hex digits> scripts/package.sh --os 17 --uefi ../uefi-k
   `f42cf528...`, kernel `2d093b3c...`) with the live DTB reaches the UniXNU menu
   and its xnu entry reaches `bsd_init`/`vfs_mountroot` when no UTRL doorbell is
   attempted; it is the safe fallback. The latest hardware image is
-  `analysis/kerneltest8-bcm-2ec74189-boot.img` (kernel `dc13210b...`, firmware
-  FD `b928759e...`), which stalled in the first RPMh BCM vote. Earlier
-  2026-12-21 images identified the SMMU mapping and CFG2/AH8 changes and proved
-  that NOP-first still does not clear the doorbell; the details are in
-  `docs/bring-up.md`. `fastboot boot` is rejected by ABL, so images are flashed
-  to `boot_a`.
+  `analysis/kerneltest10-bcm-noirq-6eca5a74-boot.img` (kernel `5412ae9b...`,
+  firmware FD `c482a4ca...`). It completed all six BCM votes and still left
+  `NOP_WR ... DBR 0x1`; earlier 2026-12-21 images identified the SMMU mapping
+  and CFG2/AH8 changes and proved that NOP-first still does not clear the
+  doorbell. The details are in `docs/bring-up.md`. `fastboot boot` is rejected
+  by ABL, so images are flashed to `boot_a`.
 - Outputs land under `out/kebab/<profile>/<config>/` of the UniXNU checkout:
   `boot/boot.img`, `payload/payload.img`, `kernel/kernel.macho` and
   `package.manifest.json`.
@@ -206,11 +206,12 @@ every image and measurement. The short version:
 - The kernel path checks the SMMU as a real 36-bit bypass (`SMMU IDR2=0x5111`)
   and records no SMMU fault. The first doorbell store retires after the bypass
   mapping, but the controller never clears `UTRLDBR` (`DBR=0x1`), and SMMU,
-  ICE, CFG2/AH8 clock requests and GCC branches all read back ready. NOP OUT as
-  the first command still fails the same way. The next data-path layer is the
-  `ufs-ddr` interconnect vote, now implemented through RPMh in the kernel; the
-  first hardware attempt reached the `SN7` BCM entry and stalled on the TCS
-  write, so the safer TCS selection/trigger version remains to be tested.
+  ICE, CFG2/AH8 clock requests and GCC branches all read back ready. The RPMh
+  TCS1 path is now proven: `SN7`/`SN0`/`SH0`/`MC0`/`ACV`/`SN11` all completed
+  with `cmdst 0x10101` and `status 0x1`. NOP OUT as the first command still
+  ends at `NOP_WR ... DBR 0x1`. The live DTB has two UFS bus paths; the kernel
+  voted the `ufs-ddr` BCMs plus `SN11`, but not `SH4`/`CN0` on `cpu-ufs`, and
+  sent ACV with max/max instead of its enable mask.
 - The low-DMA diagnostic (`kebab233a`) now activates correctly after a
   boot-arg parse fix, but its device-mapped window still hits the known
   `bzero`/`dc zva` fault and is not needed on this SMMU, whose 36-bit width

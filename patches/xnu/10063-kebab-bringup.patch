@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..5032961
+index 0000000..1440fb0
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,3000 @@
+@@ -0,0 +1,3011 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -2311,7 +2311,7 @@ index 0000000..5032961
 +
 +typedef struct {
 +	uint32_t tcs_stride, cmd_stride, irq_status, irq_clear, wait_for_cmpl,
-+	    control, status, cmd_enable, cmd_msgid, cmd_addr, cmd_data;
++	    control, status, cmd_enable, cmd_msgid, cmd_addr, cmd_data, cmd_status;
 +} kebab_rsc_layout;
 +
 +static uint16_t
@@ -2394,11 +2394,13 @@ index 0000000..5032961
 +		l.irq_status = 0x04; l.irq_clear = 0x08; l.wait_for_cmpl = 0x20;
 +		l.control = 0x24; l.status = 0x28; l.cmd_enable = 0x2c;
 +		l.cmd_msgid = 0x34; l.cmd_addr = 0x38; l.cmd_data = 0x3c;
++		l.cmd_status = 0x40;
 +	} else {
 +		l.tcs_stride = 672; l.cmd_stride = 20;
 +		l.irq_status = 0x04; l.irq_clear = 0x08; l.wait_for_cmpl = 0x10;
 +		l.control = 0x14; l.status = 0x18; l.cmd_enable = 0x1c;
 +		l.cmd_msgid = 0x30; l.cmd_addr = 0x34; l.cmd_data = 0x38;
++		l.cmd_status = 0x3c;
 +	}
 +	return l;
 +}
@@ -2410,7 +2412,7 @@ index 0000000..5032961
 +{
 +	uint32_t base = l->tcs_stride * tcs;
 +	unsigned int n = 0;
-+	if (!count || count > 4 || capacity < 3 * count + 6) {
++	if (!count || count > 4 || capacity < 3 * count + 5) {
 +		return 0;
 +	}
 +	w[n++] = (kebab_rpmh_write){base + l->control, 0};
@@ -2425,7 +2427,6 @@ index 0000000..5032961
 +	w[n++] = (kebab_rpmh_write){base + l->wait_for_cmpl, mask};
 +	w[n++] = (kebab_rpmh_write){base + l->cmd_enable, mask};
 +	w[n++] = (kebab_rpmh_write){base + l->control, 1u << 16};
-+	w[n++] = (kebab_rpmh_write){base + l->control, (1u << 16) | (1u << 24)};
 +	return n;
 +}
 +
@@ -2475,32 +2476,21 @@ index 0000000..5032961
 +		uint32_t ctrl = *(volatile uint32_t *)(b + layout.control);
 +		uint32_t stat = *(volatile uint32_t *)(b + layout.status);
 +		uint32_t cmen = *(volatile uint32_t *)(b + layout.cmd_enable);
-+		printf("KEBAB BCM: tcs%u ctrl 0x%x status 0x%x cmden 0x%x\n",
-+		    t, ctrl, stat, cmen);
-+		if (!chosen && stat != 0 && cmen == 0 &&
-+		    (ctrl & ((1u << 24) | (1u << 16))) == 0) {
++		uint32_t wait = *(volatile uint32_t *)(b + layout.wait_for_cmpl);
++		uint32_t cmdst = *(volatile uint32_t *)(b + layout.cmd_status);
++		printf("KEBAB BCM: tcs%u ctrl 0x%x status 0x%x cmden 0x%x wait 0x%x cmdst 0x%x\n",
++		    t, ctrl, stat, cmen, wait, cmdst);
++		if (!chosen && stat == 1 && cmen == 0 && wait == 0 &&
++		    (cmdst & 0x10100u) == 0 && (ctrl & (1u << 24)) == 0) {
 +			chosen = 1;
 +			tcs = t;
 +		}
 +	}
 +	if (!chosen) {
-+		for (unsigned int t = 0; t < 2; t++) {
-+			uintptr_t b = rsc + KEBAB_RSC_TCS_OFFSET + layout.tcs_stride * t;
-+			if (*(volatile uint32_t *)(b + layout.status) != 0 &&
-+			    *(volatile uint32_t *)(b + layout.cmd_enable) == 0) {
-+				chosen = 1;
-+				tcs = t;
-+				break;
-+			}
-+		}
-+	}
-+	if (!chosen) {
-+		printf("KEBAB BCM: no idle TCS\n");
++		printf("KEBAB BCM: no clean active TCS\n");
 +		return 0;
 +	}
 +	printf("KEBAB BCM: using tcs%u\n", tcs);
-+	*(volatile uint32_t *)(rsc + KEBAB_RSC_TCS_OFFSET) = 0x7u;
-+	__asm__ volatile("dsb sy" ::: "memory");
 +
 +	for (unsigned int n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
 +		kebab_rpmh_resource res;
@@ -2522,7 +2512,15 @@ index 0000000..5032961
 +		uint32_t c1 = *(volatile uint32_t *)(cbase + layout.control);
 +		*(volatile uint32_t *)(cbase + layout.control) = c1 & ~(1u << 16);
 +		__asm__ volatile("dsb sy" ::: "memory");
-+		printf("KEBAB BCM: %s prectrl 0x%x -> 0x%x\n", names[n], c0, c1);
++		*(volatile uint32_t *)(cbase + layout.wait_for_cmpl) = 0;
++		*(volatile uint32_t *)(cbase + layout.cmd_enable) = 0;
++		__asm__ volatile("dsb sy" ::: "memory");
++		uint32_t c2 = *(volatile uint32_t *)(cbase + layout.control);
++		printf("KEBAB BCM: %s prectrl 0x%x -> 0x%x wait 0x%x en 0x%x cmdst 0x%x\n",
++		    names[n], c0, c2,
++		    *(volatile uint32_t *)(cbase + layout.wait_for_cmpl),
++		    *(volatile uint32_t *)(cbase + layout.cmd_enable),
++		    *(volatile uint32_t *)(cbase + layout.cmd_status));
 +		kebab_rpmh_write writes[16];
 +		uint32_t addresses[1] = { res.address };
 +		uint32_t values[1] = { value };
@@ -2536,26 +2534,39 @@ index 0000000..5032961
 +			*(volatile uint32_t *)(rsc + KEBAB_RSC_TCS_OFFSET + writes[i].offset) = writes[i].value;
 +		}
 +		__asm__ volatile("dsb sy" ::: "memory");
++		printf("KEBAB BCM: %s armed ctrl 0x%x wait 0x%x en 0x%x\n", names[n],
++		    *(volatile uint32_t *)(cbase + layout.control),
++		    *(volatile uint32_t *)(cbase + layout.wait_for_cmpl),
++		    *(volatile uint32_t *)(cbase + layout.cmd_enable));
++		printf("KEBAB BCM: %s triggering\n", names[n]);
++		*(volatile uint32_t *)(cbase + layout.control) = (1u << 16) | (1u << 24);
++		__asm__ volatile("dsb sy" ::: "memory");
++		printf("KEBAB BCM: %s triggered\n", names[n]);
 +		int done = 0;
++		uint32_t cs = 0, st = 0;
 +		for (unsigned int i = 0; i < 10000; i++) {
-+			if (*(volatile uint32_t *)(rsc + KEBAB_RSC_TCS_OFFSET + layout.irq_status) & (1u << tcs)) {
++			cs = *(volatile uint32_t *)(cbase + layout.cmd_status);
++			st = *(volatile uint32_t *)(cbase + layout.status);
++			if ((cs & 0x10100u) == 0x10100u && st == 1) {
 +				done = 1;
 +				break;
 +			}
 +			delay(1);
 +		}
-+		uint32_t c2 = *(volatile uint32_t *)(cbase + layout.control);
-+		*(volatile uint32_t *)(cbase + layout.control) = c2 & ~(1u << 24);
++		uint32_t c3 = *(volatile uint32_t *)(cbase + layout.control);
++		*(volatile uint32_t *)(cbase + layout.control) = c3 & ~(1u << 24);
 +		__asm__ volatile("dsb sy" ::: "memory");
-+		c2 = *(volatile uint32_t *)(cbase + layout.control);
-+		*(volatile uint32_t *)(cbase + layout.control) = c2 & ~(1u << 16);
++		c3 = *(volatile uint32_t *)(cbase + layout.control);
++		*(volatile uint32_t *)(cbase + layout.control) = c3 & ~(1u << 16);
 +		__asm__ volatile("dsb sy" ::: "memory");
 +		*(volatile uint32_t *)(cbase + layout.cmd_enable) = 0;
++		*(volatile uint32_t *)(cbase + layout.wait_for_cmpl) = 0;
 +		*(volatile uint32_t *)(rsc + KEBAB_RSC_TCS_OFFSET + layout.irq_clear) = 1u << tcs;
 +		__asm__ volatile("dsb sy" ::: "memory");
-+		printf("KEBAB BCM: %s done %d ctrl 0x%x status 0x%x\n", names[n], done,
-+		    *(volatile uint32_t *)(cbase + layout.control),
-+		    *(volatile uint32_t *)(cbase + layout.status));
++		uint32_t irq = *(volatile uint32_t *)(rsc + KEBAB_RSC_TCS_OFFSET + layout.irq_status);
++		printf("KEBAB BCM: %s done %d cmdst 0x%x status 0x%x irq 0x%x ctrl 0x%x\n", names[n], done,
++		    cs, st, irq,
++		    *(volatile uint32_t *)(cbase + layout.control));
 +	}
 +	return 0;
 +}

@@ -3291,3 +3291,61 @@ Upstream was merged before the progress commit:
   `DEVICE_STATE_PLATFORM_MODE_8/9/10`. The device `feeds.toml` and
   `unixnu.lock` now override the `edk2` source to Mu_Basecore `e6a6ed8`
   (release/202608), and the firmware build succeeds with that feed.
+
+## 2026-12-22 — BCM TCS1 votes complete; the first UFS command still blocks
+
+The revised TCS sequence was built as `kerneltest9` (boot `1f084cca...`,
+kernel `7dc66c26...`, firmware FD `c482a4ca...`). It selected TCS1
+(`ctrl 0x10000`, `status 0x1`, `cmden 0x0`; TCS0 had `ctrl 0x1010000`,
+`status 0x1`, `cmden 0x3`) and printed
+`KEBAB BCM: SN7 prectrl 0x10000 -> 0x10000`, then stopped. The TCS readback
+showed the kernel had set `IRQ_ENABLE` from `0x1` to `0x7`; the first vote was
+not allowed to complete because the AP output of that TCS would raise an
+interrupt XNU has no handler for.
+
+The kernel was changed to leave `IRQ_ENABLE` untouched, poll `CMD_STATUS` and
+the TCS idle status, and print `armed` / `triggering` / `triggered` markers.
+That build is `kerneltest10` (boot `6eca5a74...`, kernel `5412ae9b...`,
+firmware FD `c482a4ca...`). It reached every BCM vote:
+
+```
+KEBAB BCM: tcs0 ctrl 0x1010000 status 0x1 cmden 0x3 wait 0x0 cmdst 0x0
+KEBAB BCM: tcs1 ctrl 0x10000 status 0x1 cmden 0x0 wait 0x0 cmdst 0x0
+KEBAB BCM: using tcs1
+KEBAB BCM: SN7 addr 0x20044 levels 4 [1650 8 1 0] vote 0x3fff value 0x6fffffff
+...
+KEBAB BCM: SN7 done 1 cmdst 0x10101 status 0x1 irq 0x0 ctrl 0x0
+...
+KEBAB BCM: SN11 done 1 cmdst 0x10101 status 0x1 irq 0x0 ctrl 0x0
+```
+
+`SN0`, `SH0`, `MC0` and `ACV` completed the same way. The votes therefore do
+retire (`IRQ_STATUS` stayed zero; `CMD_STATUS` reached `0x10101` and the TCS
+returned to idle). The sequence then printed:
+
+```
+KEBAB UFS: NOP_PRE ringing slot 0
+KEBAB UFS: NOP_WR doorbell write returned, DBR 0x1
+```
+
+The operator confirmed the `DBR` value is `0x1` and there is no line below it
+(the console is static, and USB never returns). The first UFS command still
+does not complete; the controller's subsequent register read or its descriptor
+fetch never returns. Photos: `wifi_drop/1797950246888255972728498012503.jpg`
+and `wifi_drop/17979505637808833036248061123150.jpg`.
+
+The remaining differences from the Linux path are now narrower. The live DTB
+describes two UFS bus paths in `qcom,msm-bus,vectors-KBps` (2 paths, 26 cases),
+matching Linux's `ufs-ddr` and `cpu-ufs` interconnect names:
+
+* `ufs-ddr`: UFS master to EBI. Its BCMs are `SN7`, `SN0`, `SH0`, `MC0` and
+  `ACV`; the kernel voted all five plus `SN11`. `ACV` is an enable-mask BCM
+  (`BIT(3)`), so the Linux vote is `vote_x=0`, `vote_y=8`, not the max/max
+  encoding used in this run.
+* `cpu-ufs`: APSS to `SLAVE_UFS_MEM_CFG`; the matching provider path adds
+  `SH4` (APSS `chm_apps`) and the config-NOC `CN0` (with `SN11`). Those BCMs
+  were not voted in this run.
+
+The next test adds `SH4` and `CN0`, uses the ACV enable mask, and keeps the
+successful TCS1 sequence. The last flashed image is `kerneltest10`; the safe
+fallback is `analysis/fallback-new-upstream-f42cf528-boot.img`.
