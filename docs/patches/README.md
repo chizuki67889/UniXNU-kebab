@@ -36,10 +36,12 @@ The kebab platform package is published as
 Mu-Silicium fork. The fork's recent commits are the kebab platform package, the
 UFS PHY bring-up, the SEC entry-argument HOB for the initrd handoff, the
 Mu_Basecore patch in `Resources/MuPatches/mu-basecore-kebab.patch`, and, before
-2026-12-21, the EDK2 UFS stack. As of `uefi-kebab` `a707a02` (Mu-Silicium upstream `96d84de`
-merged) the DSC/FDF no longer build `QcomUfsDxe` or
-`UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe`; the adapter source remains for
-reference and the vendor `UFSDxe` stays disabled. Before removal, the stack
+2026-12-21, the EDK2 UFS stack. As of `uefi-kebab` `f3411f3` (Mu-Silicium
+upstream `96d84de` merged) the DSC/FDF do not build `QcomUfsDxe` or
+`UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe`, and the vendor `UFSDxe` is
+re-enabled in `DXE.inc`/`APRIORI.inc` for host/IOMMU initialization;
+`TzDxeLA`/`PILDxe` stay unbuilt after the 2026-12-23 black screen. The adapter
+source remains for reference. Before removal, the stack
 booted the menu and had been bound on hardware, but it did not read UFS: on
 2026-12-20 it installed and reached the PreLinkStartup callback, then
 `DME_LINKSTARTUP` returned `UCMDARG2[7:0] = 0x1` (FAILURE) while HCS already

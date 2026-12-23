@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..f70cd0d
+index 0000000..2112928
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,3016 @@
+@@ -0,0 +1,3032 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -1563,16 +1563,25 @@ index 0000000..f70cd0d
 +	 * itself ready, which is what the v2 task book flags as the first thing to
 +	 * verify before any doorbell.
 +	 */
-+	kebab_ufs_smmu_map();
++	int do_smmu = 0;
++	int do_clkreq = 0;
++	if (PE_parse_boot_argn("kebabsmmu", &do_smmu, sizeof(do_smmu)) && do_smmu) {
++		kebab_ufs_smmu_map();
++	}
 +	{
 +		uint32_t cfg2 = ufs_rd(0xe0);
-+		uint32_t ah8 = ufs_rd(0xfc);
-+		printf("KEBAB UFS: cfg2 0x%x ah8 0x%x pre-start\n", cfg2, ah8);
-+		ufs_wr(0xfc, ah8 | 0x3cu);
-+		ufs_wr(0xe0, cfg2 | 0xffu);
++		uint32_t clkreq = ufs_rd(0xfc);
++		uint32_t ah8idle = ufs_rd(0x18);
++		printf("KEBAB UFS: cfg2 0x%x clkreq 0x%x ah8timer 0x%x pre-start\n",
++		    cfg2, clkreq, ah8idle);
++		ufs_wr(0x18, 0);
++		if (PE_parse_boot_argn("kebabclkreq", &do_clkreq, sizeof(do_clkreq)) && do_clkreq) {
++			ufs_wr(0xfc, clkreq | 0x3cu);
++			ufs_wr(0xe0, cfg2 | 0xffu);
++		}
 +		__asm__ volatile("dsb sy" ::: "memory");
-+		printf("KEBAB UFS: cfg2 0x%x ah8 0x%x pre-start after\n",
-+		    ufs_rd(0xe0), ufs_rd(0xfc));
++		printf("KEBAB UFS: cfg2 0x%x clkreq 0x%x ah8timer 0x%x pre-start after\n",
++		    ufs_rd(0xe0), ufs_rd(0xfc), ufs_rd(0x18));
 +	}
 +	printf("KEBAB UFS: start lists\n");
 +	ufs_wr(REG_UTRLRSR, 1);
@@ -1621,16 +1630,19 @@ index 0000000..f70cd0d
 +		}
 +	}
 +	printf("KEBAB UFS: takeover done\n");
-+	kebab_ufs_smmu_map();
++	if (do_smmu) {
++		kebab_ufs_smmu_map();
++	}
 +	{
 +		uint32_t cfg2 = ufs_rd(0xe0);
-+		uint32_t ah8 = ufs_rd(0xfc);
-+		printf("KEBAB UFS: cfg2 0x%x ah8 0x%x\n", cfg2, ah8);
-+		/* ufs_qcom_link_startup_post_change: clock requests and UTP clock gating. */
-+		ufs_wr(0xfc, ah8 | 0x3cu);      /* SYS | ICE | UNIPRO | AUX clk_req */
-+		ufs_wr(0xe0, cfg2 | 0xffu);     /* CFG2 UTP clock-gating cells */
++		uint32_t clkreq = ufs_rd(0xfc);
++		printf("KEBAB UFS: cfg2 0x%x clkreq 0x%x\n", cfg2, clkreq);
++		if (do_clkreq) {
++			ufs_wr(0xfc, clkreq | 0x3cu);      /* SYS | ICE | UNIPRO | AUX clk_req */
++			ufs_wr(0xe0, cfg2 | 0xffu);        /* CFG2 UTP clock-gating cells */
++		}
 +		__asm__ volatile("dsb sy" ::: "memory");
-+		printf("KEBAB UFS: cfg2 0x%x ah8 0x%x after\n", ufs_rd(0xe0), ufs_rd(0xfc));
++		printf("KEBAB UFS: cfg2 0x%x clkreq 0x%x after\n", ufs_rd(0xe0), ufs_rd(0xfc));
 +	}
 +	return 0;
 +}
@@ -2929,7 +2941,11 @@ index 0000000..f70cd0d
 +				error = kebab_bcm_vote();
 +			}
 +		}
-+		if (!kebab_224_have) {
++		int nonop = 0;
++		if (PE_parse_boot_argn("kebabnonop", &nonop, sizeof(nonop)) && nonop != 0) {
++			printf("KEBAB UFS: skipping NOP-first (kebabnonop=1)\n");
++		}
++		if (!kebab_224_have && !nonop) {
 +			error = ufs_nop_out();
 +		}
 +		static const uint8_t tur[6] = { 0x00 };

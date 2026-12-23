@@ -3393,3 +3393,68 @@ for the CFG2/clk_req writes and the NOP-first choice so the two reference
 shapes can be compared without another kernel build. The last flashed image is
 `kerneltest11`; the safe fallback is
 `analysis/fallback-new-upstream-f42cf528-boot.img`.
+
+## 2026-12-23 — vendor UFSDxe reaches the kernel; both list bases still do not unblock the fetch
+
+Three images tested the firmware-side UFS initialization and the remaining
+request-list differences:
+
+* `kerneltest12` (boot `cc1bc061...`, kernel `3efcc244...`, firmware FD
+  `ab773f91...`) re-enabled the vendor `UFSDxe` together with `TzDxeLA` and
+  `PILDxe`. The handset showed **no menu and no USB**: the TZ chain black-screened
+  before the menu. Those two modules were removed again.
+* `kerneltest13` (boot `e785bde4...`, kernel `3efcc244...`, firmware FD
+  `9cee0e4d...`) kept only the vendor `UFSDxe`. It reached the kernel; the
+  photos show the UFSDxe host state, all eight BCM votes completing, and the
+  kernel's target/readback mismatch for the task-management base:
+
+```
+KEBAB UFS: install UTRLBA 0x206f3000 UTMRBA 0x206f3300
+KEBAB UFS: readback UTRLBA 0x206f3000 UTMRBA 0x9a126000
+...
+KEBAB UFS: NOP_PRE ringing slot 0
+KEBAB UFS: NOP_WR doorbell write returned, DBR 0x1
+```
+
+  The firmware's UFSDxe left its own task-management list at `0x9a126000`; the
+  production normal patch made `UTMRLBA` conditional on `kebabutmrl`, so the
+  kernel never overwrote it. The UFS host's own SMMU mapping was already the
+  `0x0e0`/bank 73 and `0x4e0`/bank 72 bypass-context form before the kernel
+  mapped it again. The photos are
+  `wifi_drop/17980372871718171528660849784466.jpg` and
+  `wifi_drop/17980373130202678371089937632273.jpg`.
+* `kerneltest14` (boot `51c9a076...`, kernel `45ada596...`, firmware FD
+  `9cee0e4d...`) made the kernel always install both bases, disarmed the AH8
+  idle timer, and used `kebabsmmu=1 kebabclkreq=0` with no BCM vote. The photo
+  confirms both bases read back correctly and the timer is zero, but the first
+  NOP still stops at the same point:
+
+```
+KEBAB UFS: install UTRLBA 0x206f3000 UTMRBA 0x206f3300
+KEBAB UFS: readback UTRLBA 0x206f3000 UTMRBA 0x206f3300
+...
+KEBAB UFS: cfg2 0x30f1130f clkreq 0x0 ah8timer 0x0 pre-start
+...
+KEBAB UFS: NOP_PRE ringing slot 0
+KEBAB UFS: NOP_WR doorbell write returned, DBR 0x1
+```
+
+  The photo is `wifi_drop/1798038507788912471367213371119.jpg`. The stale
+  task-management base was therefore not the blocker, and neither was the
+  `0x18` AH8 timer (it already read zero).
+
+The kernel now has boot-arg switches for the remaining variables:
+`kebabsmmu` (default off; `1` re-installs the kernel's bypass mapping over
+UFSDxe's HALIOMMU state), `kebabclkreq` (default off; `1` restores the CFG2 and
+clk_req writes) and `kebabnonop` (`1` skips the NOP-first command and sends the
+TUR directly with the production descriptor). Two images are built from
+`kerneltest14`'s kernel and left unflashed:
+
+* `analysis/kerneltest15-smmuoff-f468cffd-boot.img` — SMMU mapping off,
+  NOP-first; tests whether preserving UFSDxe's HALIOMMU mapping fixes the fetch.
+* `analysis/kerneltest16-smmuoff-tur-da17b5f7-boot.img` — SMMU mapping off,
+TUR-first; tests the working 8T driver's command order.
+
+The next measurement is one of those two. A black screen with `TzDxeLA`/
+`PILDxe` plus the vendor `UFSDxe` is a closed direction unless new firmware
+evidence changes the dependency picture.
