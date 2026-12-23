@@ -46,10 +46,10 @@ index 19b4065..4cb9d86 100644
  bsd/dev/unix_startup.c			standard
 diff --git a/bsd/dev/kebab_ufs.c b/bsd/dev/kebab_ufs.c
 new file mode 100644
-index 0000000..1440fb0
+index 0000000..f70cd0d
 --- /dev/null
 +++ b/bsd/dev/kebab_ufs.c
-@@ -0,0 +1,3011 @@
+@@ -0,0 +1,3016 @@
 +/*
 + * KEBAB internal UFS root device (read-only).
 + *
@@ -2448,7 +2448,10 @@ index 0000000..1440fb0
 +kebab_bcm_vote(void)
 +{
 +	static const char * const names[] = {
-+		"SN7", "SN0", "SH0", "MC0", "ACV", "SN11"
++		"SN7", "SN0", "SH0", "MC0", "ACV", "SN11", "SH4", "CN0"
++	};
++	static const uint32_t enable_masks[] = {
++		0, 0, 0, 0, 1u << 3, 0, 0, 0
 +	};
 +	uintptr_t db = ml_io_map((vm_offset_t)KEBAB_CMD_DB_BASE, KEBAB_CMD_DB_SIZE);
 +	uintptr_t rsc = ml_io_map((vm_offset_t)KEBAB_RSC_DRV_BASE, 0x10000);
@@ -2500,11 +2503,13 @@ index 0000000..1440fb0
 +			printf("KEBAB BCM: %s missing rc %d\n", names[n], rc);
 +			continue;
 +		}
-+		uint32_t vote = 0x3fffu;
-+		uint32_t value = 0x60000000u | (vote << 14) | vote;
-+		printf("KEBAB BCM: %s addr 0x%x levels %u [%x %x %x] vote 0x%x value 0x%x\n",
++		uint32_t enable_mask = enable_masks[n];
++		uint32_t vote_x = enable_mask ? 0u : 0x3fffu;
++		uint32_t vote_y = enable_mask ? enable_mask : 0x3fffu;
++		uint32_t value = 0x60000000u | (vote_x << 14) | vote_y;
++		printf("KEBAB BCM: %s addr 0x%x levels %u [%x %x %x] vote_x 0x%x vote_y 0x%x value 0x%x\n",
 +		    names[n], res.address, res.level_count, res.levels[0],
-+		    res.levels[1], res.levels[2], vote, value);
++		    res.levels[1], res.levels[2], vote_x, vote_y, value);
 +		uintptr_t cbase = rsc + KEBAB_RSC_TCS_OFFSET + layout.tcs_stride * tcs;
 +		uint32_t c0 = *(volatile uint32_t *)(cbase + layout.control);
 +		*(volatile uint32_t *)(cbase + layout.control) = c0 & ~(1u << 24);

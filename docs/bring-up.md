@@ -3349,3 +3349,47 @@ matching Linux's `ufs-ddr` and `cpu-ufs` interconnect names:
 The next test adds `SH4` and `CN0`, uses the ACV enable mask, and keeps the
 successful TCS1 sequence. The last flashed image is `kerneltest10`; the safe
 fallback is `analysis/fallback-new-upstream-f42cf528-boot.img`.
+
+## 2026-12-22 — all eight BCM votes complete; the host fetch still stalls
+
+The next build, `kerneltest11` (boot `3f8643a7...`, kernel `3efcc244...`,
+firmware FD `c482a4ca...`), added `SH4` and `CN0` and changed ACV to
+`vote_x=0`, `vote_y=8` (`value 0x60000008`). The photos show all eight votes
+completing:
+
+```
+KEBAB BCM: SN7 done 1 cmdst 0x10101 status 0x1 irq 0x0 ctrl 0x0
+...
+KEBAB BCM: ACV addr 0x5007c levels 1 [1 0 0] vote_x 0x0 vote_y 0x8 value 0x60000008
+...
+KEBAB BCM: SH4 done 1 cmdst 0x10101 status 0x1 irq 0x0 ctrl 0x0
+...
+KEBAB BCM: CN0 done 1 cmdst 0x10101 status 0x1 irq 0x0 ctrl 0x0
+KEBAB UFS: NOP_PRE ringing slot 0
+KEBAB UFS: NOP_WR doorbell write returned, DBR 0x1
+```
+
+There is no `NOP_DONE` or timeout line below it (photos
+`wifi_drop/17980338803151603411972527550225.jpg` and
+`wifi_drop/17980339193244461688536579973286.jpg`). The BCM votes are therefore
+complete for both Linux paths, but the controller still cannot complete the
+first UFS fetch. The next differences are in the host/request-list state, not
+the RPMh vote:
+
+* The working reference production path (OnePlus 8 Pro `Sm8250Ufs`, and the
+  working 8T `kebab_ufs`) does not vote BCMs or write CFG2/clk_req in the
+  kernel.
+* The 8 Pro production path installs **both** `UTRLBA` and `UTMRLBA` while both
+  lists are stopped, then starts only `UTRLRSR`; our mode-2 path stops the task
+  list but leaves the firmware's `UTMRLBA` in place.
+* The 8 Pro production path disarms the AH8 idle timer (`0x18=0`); our kernel
+  currently writes 0xfc/0xe0 (clk_req/CFG2) but never reads or clears 0x18.
+* The working 8T driver's first command is a TUR with UTRD `DW0` bit 24 set;
+  the current `kerneltest10`/`kerneltest11` first command is a NOP OUT with
+  that bit clear.
+
+The next test sets both list bases, disarms AH8, and adds boot-arg switches
+for the CFG2/clk_req writes and the NOP-first choice so the two reference
+shapes can be compared without another kernel build. The last flashed image is
+`kerneltest11`; the safe fallback is
+`analysis/fallback-new-upstream-f42cf528-boot.img`.

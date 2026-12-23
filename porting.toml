@@ -4,7 +4,7 @@ schema_version = 1
 name = "kebab"
 soc = "SM8250"
 os_profile = "ipados-17.7.11-21H461"
-summary = "OnePlus 8T (KB2000). Firmware, boot menu, payload and DarwinBoot are verified on hardware. The format-2 boot image uses the handset live firmware FDT and the Android-ramdisk payload (UniXNURamDiskDxe); the 2026-12-22 sync pins upstream UniXNU 484b8a6 and uefi-kebab a707a02, with the local framework fork at 745b26d. The UEFI UFS stack is removed from the firmware; the kernel kebab_ufs.c driver owns UFS. SMMU bypass context banks are mapped (0x0e0->bank 73, 0x4e0->bank 72; CBAR=0x10000, CBA2R=1, SCTLR=0; IDR2=0x5111, no fault), CFG2/AH8 and GCC are ready, ICE is bypassed, and the first doorbell store retires; the controller still leaves UTRLDBR set (DBR=0x1). The RPMh TCS1 sequence is proven: TCS0 is busy, TCS1 is selected, IRQ_ENABLE is left at 0x1, and SN7/SN0/SH0/MC0/ACV/SN11 all completed with cmdst 0x10101 and status 1. The first NOP still ends at NOP_WR DBR 0x1 with no NOP_DONE or timeout. The live DTB has two UFS paths; the next difference is the cpu-ufs BCMs SH4/CN0 and the ACV enable-mask encoding. The last flashed image is analysis/kerneltest10-bcm-noirq-6eca5a74-boot.img; the safe fallback is analysis/fallback-new-upstream-f42cf528-boot.img. Display, touch, GPU and Wi-Fi are not started."
+summary = "OnePlus 8T (KB2000). Firmware, boot menu, payload and DarwinBoot are verified on hardware. The format-2 boot image uses the handset live firmware FDT and the Android-ramdisk payload (UniXNURamDiskDxe); the 2026-12-22 sync pins upstream UniXNU 484b8a6 and uefi-kebab a707a02, with the local framework fork at 745b26d. The UEFI UFS stack is removed from the firmware; the kernel kebab_ufs.c driver owns UFS. SMMU bypass context banks are mapped (0x0e0->bank 73, 0x4e0->bank 72; CBAR=0x10000, CBA2R=1, SCTLR=0; IDR2=0x5111, no fault), CFG2/clk_req and GCC branches are set, ICE is bypassed, and the first doorbell store retires; the controller still leaves UTRLDBR set (DBR=0x1). The RPMh TCS1 sequence is proven: all eight BCM votes (SN7/SN0/SH0/MC0/ACV/SN11/SH4/CN0) completed with cmdst 0x10101 and status 1; ACV used its enable mask. The first NOP still ends at NOP_WR DBR 0x1 with no NOP_DONE or timeout. The next differences are the host/request-list state: both UTRLBA/UTMRLBA installed, the extra CFG2/clk_req and BCM writes, the AH8 idle timer and TUR-first ordering. The last flashed image is analysis/kerneltest11-bcm-paths-3f8643a7-boot.img; the safe fallback is analysis/fallback-new-upstream-f42cf528-boot.img. Display, touch, GPU and Wi-Fi are not started."
 
 [[area]]
 id = "configuration"
@@ -43,14 +43,15 @@ findings = [
   "2026-12-22 upstream sync: the package workflow pins upstream UniXNU 484b8a6 and uefi-kebab a707a02; the local framework fork is 745b26d. The merged gitlinks carry XnuPrelink c9082c97 and AppleKeyStoreState f08daaa; ArmCpu 13a27d44, ArmDTPlatform e8bd8d5 and DarwinBoot 28bf7ae are unchanged. docs/patches/unixnu-bootimg-dtb.patch still applies to upstream 484b8a6 and docs/patches/darwinboot-kebab.patch still applies to DarwinBoot 28bf7ae. feeds.toml and unixnu.lock override the edk2 feed from cfb93724 to mu_basecore e6a6ed8 because Mu-Silicium's Common/Mu needs DEVICE_STATE_PLATFORM_MODE_8/9/10; the first synced firmware build failed in ColorBarDisplayDeviceStateLib.c and the build with e6a6ed8 produced FD c482a4ca. docs/patches/mu-basecore-kebab.patch is rebased to e6a6ed8 and the UEFI UFS-stack diagnostics were removed.",
   "2026-12-22 boot configuration: board.toml/package/unixnu.toml keep kebabgcc=1 and add kebabbcm=1 for the kernel RPMh BCM vote; kebab233a is removed. The low-DMA parse fix exposed the device-mapped bzero/dc zva fault, and IDR2=0x5111 shows the ordinary DMA address is within the 36-bit SMMU range.",
   "2026-12-22 kerneltest10: the kernel selected TCS1 (TCS0 ctrl 0x1010000, cmden 0x3; TCS1 ctrl 0x10000, status 0x1, cmden 0x0), left IRQ_ENABLE at 0x1, and completed all six RPMh BCM votes (SN7/SN0/SH0/MC0/ACV/SN11 done 1 cmdst 0x10101 status 0x1). The first NOP still printed NOP_WR DBR 0x1 and no line followed; the operator confirmed there is no NOP_DONE or timeout. The DTB has two UFS bus paths, matching Linux ufs-ddr and cpu-ufs; the kernel voted ufs-ddr plus SN11 but not SH4/CN0 and used max/max for ACV.",
+  "2026-12-22 kerneltest11: the added cpu-ufs BCMs SH4/CN0 and ACV enable-mask encoding completed (SH4/CN0 done 1; ACV value 0x60000008). The first NOP still ended at NOP_WR DBR 0x1 with no line below. The flash state now matches both Linux UFS paths; the remaining differences are host/request-list details (both list bases, CFG2/clk_req writes, BCM votes, AH8 idle timer, TUR-first).",
 ]
 completion = ["Every source pin resolves and the selected components have records; unixnu status reports the intended overrides."]
 limits = [
-  "The record covers the boot/menu path and the kernel UFS bring-up. The latest hardware image is kerneltest10 (boot 6eca5a74, kernel 5412ae9b, FD c482a4ca); it completes all six RPMh BCM votes but still stops at NOP_WR DBR 0x1 with no NOP_DONE or timeout. The next test must add the cpu-ufs BCMs SH4/CN0 and the ACV enable mask; boot_a can always be restored from the f42cf528 fallback.",
+  "The latest hardware image is kerneltest11 (boot 3f8643a7, kernel 3efcc244, FD c482a4ca); all eight BCM votes complete but NOP_WR still reads DBR 0x1 with no NOP_DONE/timeout. The next test targets host/request-list state; the f42cf528 fallback remains available.",
 ]
 next_action = [
-  "Implement the cpu-ufs BCM votes SH4/CN0 and the ACV enable mask, rebuild, and test the same NOP path.",
-  "Keep the f42cf528 fallback recoverable; record the next hardware result in docs/bring-up.md.",
+  "Test the host/request-list shape from the working reference production path: both UTRLBA/UTMRLBA, AH8 idle timer cleared, CFG2/clk_req and BCM toggled, and TUR-first as a separate variant.",
+  "Keep the f42cf528 fallback recoverable and record each hardware result.",
 ]
 [[area.evidence]]
 kind = "source"
@@ -95,13 +96,14 @@ findings = [
   "2026-12-20: the docs/patches/mu-basecore-kebab.patch copy was refreshed from uefi-kebab b271003 so the reference in docs/patches/README.md matches the patch the build applies (the copy had not been updated since 2026-12-14).",
   "2026-12-22 sync and build: Mu-Silicium upstream 96d84de merged as uefi-kebab a707a02. The kebab DSC/FDF no longer build QcomUfsDxe or EDK2 UfsPassThruDxe/ScsiBusDxe/ScsiDiskDxe; QcomUfsDxe is source-only and vendor UFSDxe stays disabled. KebabUfsClockDxe maps 0x0e0/0x4e0 through bypass context banks. Resources/MuPatches/mu-basecore-kebab.patch was rebased to Mu_Basecore e6a6ed8 and the UFS diagnostics were removed; the Event.c group-event hunk is upstream. The device feeds.toml overrides edk2 to e6a6ed8; after supplying libuuid headers locally for BaseTools, the firmware built as FD c482a4ca. That FD has not been re-flashed.",
   "2026-12-22 kerneltest9/kerneltest10 used firmware FD c482a4ca (uefi-kebab a707a02). The synced firmware reaches the kernel and lets all six RPMh BCM votes complete; the first UFS command still leaves DBR 0x1, so the remaining gap is in the kernel/interconnect/UFS data path, not the removed UEFI stack or the firmware PHY bring-up.",
+  "2026-12-22 kerneltest11 used firmware FD c482a4ca; all eight RPMh BCM votes completed, but the first UFS fetch still stalls. The remaining work is kernel host/list state, not the firmware stack or PHY supply.",
 ]
 completion = ["Firmware boots from boot_a, the menu is rendered on the panel, the keys navigate it and the log is readable."]
 limits = [
-  "USB is not brought up; the panel and firmware log ring are the only transports. The synced 2026-12-22 firmware (FD c482a4ca) is flashed with kerneltest10 and reaches the kernel; the RPMh votes complete, but the first UFS command still leaves DBR 0x1. The remaining work is the kernel/NoC/UFS data path, not the removed UEFI stack.",
+  "USB is not brought up; the panel/firmware ring are the only transports. FD c482a4ca with kerneltest11 reaches the kernel and all eight BCM votes complete; the first UFS fetch still hangs. The firmware stack is not the remaining blocker.",
 ]
 next_action = [
-  "Keep the synced firmware and Mu_Basecore feed; support the kernel BCM/NoC investigation; re-verify the menu with the next full image if needed.",
+  "Keep the synced firmware and Mu_Basecore feed; support the kernel host/list investigation.",
 ]
 [[area.evidence]]
 kind = "device"
@@ -202,15 +204,16 @@ findings = [
   "2026-12-21 RPMh BCM: the kernel maps cmd-db 0x80860000 (magic 0x0c0330db) and apps RSC drv-2 0x18220000, TCS offset 0xd00, and votes SN7/SN0/SH0/MC0/ACV/SN11 with value 0x60000000|(vote<<14)|vote. kerneltest8-bcm printed SN7 addr/levels then stalled at the TCS write; the code now selects an idle TCS0/TCS1, clears trigger then AMC enable in the U-Boot/Linux order and polls IRQ_STATUS, but that build was cancelled before hardware test.",
   "2026-12-22 kerneltest10: TCS0 is the firmware's busy path (ctrl 0x1010000, cmden 0x3); TCS1 (ctrl 0x10000, status 1, cmden 0) is selected. With IRQ_ENABLE left at 0x1, SN7/SN0/SH0/MC0/ACV/SN11 all completed (done 1 cmdst 0x10101 status 1 irq 0 ctrl 0). NOP still ends at NOP_WR DBR 0x1 with no NOP_DONE or timeout, so the first UFS descriptor fetch remains blocked.",
   "2026-12-22 path analysis: the live DTB's qcom,msm-bus,vectors-KBps has two paths matching Linux's ufs-ddr (UFS master to EBI) and cpu-ufs (APSS to SLAVE_UFS_MEM_CFG). The kernel voted the ufs-ddr BCMs SN7/SN0/SH0/MC0/ACV plus SN11, but not the cpu-ufs BCMs SH4/CN0; ACV is an enable-mask BCM (BIT(3)) and should be sent as vote_x=0, vote_y=8, not max/max. This is the next difference to test.",
+  "2026-12-22 kerneltest11: all eight BCM votes completed, including the cpu-ufs path SH4/CN0 and ACV with its enable mask. NOP still left DBR 0x1. The remaining gap is host/request-list state: the 8 Pro production path sets both UTRLBA and UTMRLBA (task list stopped), does not vote BCM or write CFG2/clk_req in the kernel, disarms the AH8 idle timer (0x18=0), and its working 8T reference sends TUR first with UTRD bit 24 set.",
 ]
 completion = ["IOFindBSDRoot selects ufsroot0 and the root APFS volume mounts read-only from the userdata partition."]
 limits = [
-  "The host, PHY and link are up. SMMU IDR2=0x5111 (36-bit), bypass context banks, CFG2/AH8, GCC and ICE all read as expected. The RPMh TCS1 sequence completes all six BCM votes (cmdst 0x10101, status 1), but the first NOP still ends at DBR 0x1 and the controller's next register read or descriptor fetch does not return. The ufs-ddr path BCMs plus SN11 were voted; the cpu-ufs BCMs SH4/CN0 and the ACV enable-mask encoding are still missing. Last flashed image: kerneltest10; fallback: f42cf528.",
+  "The host, PHY and link are up; SMMU IDR2=0x5111 (36-bit) and bypass context banks, CFG2/clk_req, GCC and ICE read as expected. All eight RPMh BCM votes complete (cmdst 0x10101, status 1), but the first NOP still ends at DBR 0x1 and the controller's next read/fetch does not return. The next test sets both list bases, disarms the AH8 timer and isolates the extra CFG2/BCM writes and TUR-first order. Last flashed image: kerneltest11; fallback: f42cf528.",
 ]
 next_action = [
-  "Add SH4/CN0 and the ACV enable mask, rebuild, and repeat the NOP test.",
-  "If DBR still stays 1, investigate the post-doorbell controller read and the UTRD/UCD fetch path (XPU/NoC/SMMU attributes) rather than the BCM vote.",
-  "Keep the 2026-12-19 f42cf528 image as fallback; the last flashed image is kerneltest10.",
+  "Install both UTRLBA and UTMRLBA while stopped, disarm AH8 (0x18=0), and compare with CFG2/clk_req and BCM votes disabled.",
+  "Test TUR-first with UTRD bit 24 set, then NOP-first.",
+  "If the first fetch still hangs, instrument the exact post-doorbell register read and investigate the UTRD/UCD/XPU/SMMU data path.",
 ]
 [[area.evidence]]
 kind = "source"
@@ -378,13 +381,14 @@ findings = [
   "2026-12-20: docs/patches/mu-basecore-kebab.patch was refreshed to match Resources/MuPatches/mu-basecore-kebab.patch at uefi-kebab b271003 (adds the [KUFSERR]/[KUFSOK] UFS diagnostics to the historical copy).",
   "2026-12-21/22 kernel and packaging: the workflow pins upstream UniXNU 484b8a6 and uefi-kebab a707a02; framework fork 745b26d; the edk2 feed is overridden to e6a6ed8. The XNU patches now carry SMMU bypass mapping, CFG2/AH8, NOP-first and the RPMh BCM vote. Firmware FD c482a4ca built. Images: kerneltest2 bbc75fd3, kerneltest3 17acc171, kerneltest4 ccd4713d, kerneltest5 f6cf30fa, kerneltest5b a2019937 (kebab233a ineffective before the parse fix), kerneltest6 dee0e434 (low-DMA bzero panic), kerneltest6b 79b3cafb, kerneltest7b-val ab3c4e07 (NOP-first), kerneltest8-bcm 2ec74189 (first BCM attempt). The 2026-12-22 build of the safer BCM kernel was cancelled before completion.",
   "2026-12-22 kerneltest9 (boot 1f084cca, kernel 7dc66c26, FD c482a4ca) set IRQ_ENABLE to 0x7 and stalled after the BCM prectrl; kerneltest10 (boot 6eca5a74, kernel 5412ae9b, FD c482a4ca) leaves IRQ_ENABLE at 0x1 and completes all six BCM votes (cmdst 0x10101, status 1) but still stops at NOP_WR DBR 0x1 with no line below. The no-IRQ TCS/poll patch is the change carried by this commit; the next patch will add SH4/CN0 and the ACV enable mask.",
+  "2026-12-22 kerneltest11: boot 3f8643a7, kernel 3efcc244, firmware FD c482a4ca. All eight BCM votes completed; NOP_PRE/NOP_WR printed with DBR 0x1 and no NOP_DONE or timeout. The next patch targets the host/request-list state modeled on the working 8 Pro production path: install both UTRLBA and UTMRLBA, disarm the AH8 idle timer, and make CFG2/clk_req and NOP-first selectable for comparison.",
 ]
 completion = ["The boot image loads, the menu appears and the kernel is entered."]
 limits = [
-  "The format-2 boot image reaches the UniXNU menu with the handset live firmware FDT. The latest hardware image is kerneltest10 (boot 6eca5a74, kernel 5412ae9b, FD c482a4ca), which completes all six RPMh BCM votes but still leaves NOP_WR DBR 0x1; the next code change adds SH4/CN0 and the ACV enable mask. The package workflow pins upstream UniXNU 484b8a6 and uefi-kebab a707a02 and needs .cache/firmware/live.dtb.",
+  "The latest hardware image is kerneltest11 (boot 3f8643a7, kernel 3efcc244, FD c482a4ca); all eight BCM votes complete but NOP_WR still reads DBR 0x1. The next patch compares the host/request-list state with the working reference production paths. The package workflow pins upstream UniXNU 484b8a6 and uefi-kebab a707a02.",
 ]
 next_action = [
-  "Implement and test the cpu-ufs BCM set (SH4/CN0) and ACV enable-mask encoding; then continue the UFS data path.",
+  "Add boot-arg switches for the next comparison and build the reference-shaped images; test CFG2/clk_req on/off, BCM on/off, and TUR-first.",
 ]
 [[area.evidence]]
 kind = "device"
@@ -472,13 +476,14 @@ findings = [
   "2026-12-20: the docs/patches/mu-basecore-kebab.patch copy was refreshed to the uefi-kebab b271003 patch that the build applies, so the [KUFSERR]/[KUFSOK] diagnostic messages described here are visible in the device reference copy too.",
   "2026-12-21/22 diagnostics: the kernel logs SMMU IDR2/SMR/S2CR/CBAR/CBA2R/SCTLR, global fault registers after the doorbell, CFG2/AH8, GCC branches, ICE bypass, NOP_PRE/NOP_WR/NOP_DONE, and RPMh cmd-db/RSC/TCS lines. The SMMU fault read after MARK_C showed gfsr=0; the first BCM log stopped after SN7 addr/levels before the vote line, with TCS control 0x01000000. kebab233a was parsed after allocation; after the fix the device-mapped window hit bzero/dc zva. The UEFI stack is removed, so its [KUFSOK]/[KUFSERR] prints no longer run.",
   "2026-12-22 kerneltest9 vs kerneltest10 isolated the TCS hang: setting IRQ_ENABLE to 0x7 made the BCM vote stall after prectrl; leaving it at 0x1, polling CMD_STATUS/TCS idle, and printing armed/triggering/triggered let all six votes complete. The NOP still leaves DBR 0x1, and no NOP_DONE or timeout line appears (operator-confirmed); the console is the only evidence beyond USB silence.",
+  "2026-12-22 kerneltest11 photos show SN7, SN0, SH0, MC0, ACV, SN11, SH4 and CN0 all done 1 cmdst 0x10101 status 0x1 irq 0x0 ctrl 0x0; ACV vote_x 0x0 vote_y 0x8. NOP_WR still reads DBR 0x1 and the console has no line below it. The next build must add host/list diagnostics and compare the working reference path.",
 ]
 completion = ["A failed boot leaves enough on the panel or over a transport to identify the failed stage."]
 limits = [
-  "The panel and 256 KiB firmware ring are the only log transports; USB only reports 05c6:900e. The UEFI stack is removed. The RPMh BCM votes now complete and log armed/triggering/triggered/done; the first UFS command still ends at NOP_WR DBR 0x1 with no NOP_DONE or timeout (operator-confirmed).",
+  "The panel and firmware ring are the only transports; USB only reports 05c6:900e. All eight BCM votes complete and log armed/triggering/triggered/done; the first UFS command still ends at NOP_WR DBR 0x1 with no later line.",
 ]
 next_action = [
-  "Add the missing BCMs and ACV mask and repeat; if DBR stays 1, instrument the first post-doorbell controller read and the descriptor/XPU state.",
+  "Instrument the host/list state (UTMRLBA readback, AH8 timer, CFG2/clk_req values, first register read after the doorbell) to locate the post-ring hang.",
 ]
 [[area.evidence]]
 kind = "device"
