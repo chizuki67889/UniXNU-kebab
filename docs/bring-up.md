@@ -12,7 +12,11 @@ The authoritative summary of where the port stands is
 [`porting.toml`](../porting.toml), and the repository overview is
 [`README.md`](../README.md).
 
-## Current state (2026-12-19)
+## State on 2026-12-19
+
+This section is kept as the record of that point. The current state is in the
+repository README/AGENTS and `porting.toml`; the latest measurements are the
+dated sections at the end of this file.
 
 The hardware tree and the ADT moved to the format 2 model: `dts/kebab.dts` now
 includes the shared `UniXNU-sm8250-common/dts/sm8250.dtsi` (CPUs, PSCI, GICv3,

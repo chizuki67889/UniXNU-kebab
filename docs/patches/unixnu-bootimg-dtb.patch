@@ -1,18 +1,18 @@
 diff --git a/scripts/unixnu/bootimg.py b/scripts/unixnu/bootimg.py
-index ed13356..152a29f 100644
+index 748e864..8baa6db 100644
 --- a/scripts/unixnu/bootimg.py
 +++ b/scripts/unixnu/bootimg.py
-@@ -152,6 +152,13 @@ def build(ctx, uefi, fd, dtb, ramdisk=None, output=None):
+@@ -156,6 +156,13 @@ def build(ctx, uefi, fd, dtb, ramdisk=None, output=None):
          kernel_path.write_bytes(kernel)
          candidate = scratch / 'boot.img'
          command = ['python3', mkbootimg, '--kernel', kernel_path, '--ramdisk', ramdisk_path, '-o', candidate]
 +        # kebab: header v2 needs a dtb argument - the OnePlus 8T ABL rejects an
 +        # image with an empty dtb field ("DTB image must not be empty") even
 +        # though the same tree is appended to the kernel above.
-+        if int(image.get('header_version', 0)) > 1:
++        if int(image.get('header_version', 0)) == 2 and append_dtb:
 +            dtb_path = scratch / 'device.dtb'
 +            dtb_path.write_bytes(tree)
 +            command += ['--dtb', str(dtb_path)]
-         for key in MKBOOTIMG_FLAGS:
+         flags = ('header_version', 'os_version', 'os_patch_level', 'cmdline') if image.get('header_version', 0) >= 3 else MKBOOTIMG_FLAGS
+         for key in flags:
              if key in image:
-                 command += [f'--{key}', str(image[key])]

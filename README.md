@@ -32,7 +32,7 @@ Tested on a KB2000 (12+256, unlocked). Hardware observations are in
 | --- | --- |
 | Firmware, boot menu, payload volume, DarwinBoot | verified on hardware; the boot image carries the handset live device tree as its firmware FDT (staged by the firmware preflight from `.cache/firmware/live.dtb`), while the format-2 board DTS feeds the ADT only. The 2026-12-23 firmware (`uefi-kebab` `f3411f3`) re-enables the vendor UFSDxe and builds as FD `9cee0e4d...`; the UFSDxe+`TzDxeLA`+`PILDxe` build (FD `ab773f91...`, `kerneltest12`) black-screened before the menu, so those two modules are not built. The UFSDxe-only FD reaches the kernel |
 | UEFI UFS stack | the EDK2 `UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe` stack and its `QcomUfsDxe` adapter are out of the build; `QcomUfsDxe` remains source-only. The vendor `UFSDxe` is re-enabled in `uefi-kebab` `f3411f3` for host and IOMMU initialization. It reaches the kernel and its HALIOMMU/task-list state is visible, but the kernel's first descriptor fetch still stalls. `TzDxeLA`/`PILDxe` stay unbuilt after the `kerneltest12` black screen |
-| Kernel build | `scripts/package.sh` builds it with upstream UniXNU `484b8a6`; the `package` workflow runs the same command on a macOS runner and needs the proprietary inputs under `.cache/firmware`. The firmware edk2 feed is pinned by `feeds.toml` to `mu_basecore` `e6a6ed8`, matching Mu-Silicium `96d84de` |
+| Kernel build | `scripts/package.sh` builds it with upstream UniXNU `6a8a363`; the `package` workflow runs the same command on a macOS runner and needs the proprietary inputs under `.cache/firmware`. The firmware edk2 feed is pinned by `feeds.toml` to `mu_basecore` `e6a6ed8`, matching Mu-Silicium `96d84de` |
 | UFS PHY, link and host | up: `KebabUfsClockDxe` runs the vendor QMP v4 sequence in firmware and reports `pcs raw 1 ready 1 at 0 ms`; the host reads `HCS` with `utrlrdy`, `utmrrdy`, `uicrdy` and DP set. UIC `DME_LINKSTARTUP` completes `UCCS` but returns `UCMDARG2[7:0] = 0x1` (control-command FAILURE), which the earlier `IS 0x0` note missed; the current normal path installs both `UTRLBA` and `UTMRLBA` while keeping the task list stopped |
 | First UFS command | `kerneltest13`/`14` use the UFSDxe-only firmware. The vendor UFSDxe leaves SMMU context banks and a task-management base (`0x9a126000`) behind; the kernel now installs both list bases (`UTRLBA 0x206f3000`, `UTMRBA 0x206f3300`, both read back matching), clears the AH8 idle timer (`0x18=0`), and by default disables the CFG2/clk_req writes and BCM votes. The first doorbell store retires, but the controller leaves `UTRLDBR` set (`DBR=0x1`) and the next register read never returns; there is no `NOP_DONE` or timeout. `kerneltest15` (SMMU mapping off, NOP-first) and `kerneltest16` (SMMU mapping off, TUR-first) are built and ready but were not flashed. The SMMU reports 36-bit address widths (`IDR2=0x5111`) and no fault (`gfsr=0`) |
 | Interconnect vote | TCS1 works. TCS0 is the firmware's busy path (`ctrl 0x1010000`, `cmden 0x3`); TCS1 (`ctrl 0x10000`, `status 0x1`, `cmden 0x0`) was selected. With `IRQ_ENABLE` left untouched, `SN7`/`SN0`/`SH0`/`MC0`/`ACV`/`SN11` and the added `SH4`/`CN0` all completed (`done 1 cmdst 0x10101 status 0x1`); ACV used `vote_x=0`, `vote_y=0x8`. The votes are now off in the current boot args and can be re-enabled with `kebabbcm=1`; the remaining reference differences are the UFSDxe HALIOMMU/SMMU mapping and NOP-first vs TUR-first |
@@ -135,19 +135,19 @@ everything and finishes in a few minutes. The repository carries the official
 `UNIXNU_UNIQUE_CHIP_ID` secret) and the official `Porting record` check, which
 runs on push and pull request.
 
-The build checkout is upstream UniXNU `main` (`484b8a6`, synced 2026-12-22) with
-the components it pins (ArmCpu `13a27d44`, ArmDTPlatform `e8bd8d5`, DarwinBoot
-`28bf7ae`, XnuPrelink `c9082c9`, AppleKeyStoreState `f08daac`); `uefi-kebab` is
+The build checkout is upstream UniXNU `main` (`6a8a363`, synced 2026-12-23) with
+the components it pins (ArmCpu `13a27d44`, ArmDTPlatform `8491e98`, DarwinBoot
+`28bf7ae`, XnuPrelink `0ac4483`, AppleKeyStoreState `f08daac`); `uefi-kebab` is
 `f3411f3` (Mu-Silicium upstream `96d84de` merged, plus the kernel-UFS path,
 SMMU bypass banks, the UEFI UFS stack removed, and the vendor UFSDxe
 re-enabled). The local framework fork
-`chizuki67889/UniXNU` is at `745b26d` and also carries the Linux host build fixes
+`chizuki67889/UniXNU` is at `2bcdaf2` and also carries the Linux host build fixes
 (`UNIXNU_XCRUN`, `UNIXNU_TCSH` and the v2 `--dtb` argument).
 `scripts/package.sh` is the upstream `templates/package.sh` unchanged. Two
 patches in [`docs/patches/`](docs/patches/) are applied on top:
 `darwinboot-kebab.patch`, rebased to DarwinBoot `28bf7ae` and applied by the
 firmware preflight to the component, and `unixnu-bootimg-dtb.patch`, rebased to
-upstream main `484b8a6` and applied by hand to the UniXNU checkout because
+upstream main `6a8a363` and applied by hand to the UniXNU checkout because
 upstream main only appends the device tree to the kernel while the OnePlus 8T
 ABL requires the header dtb field. The board's `[firmware]` patch is
 `mu-basecore-kebab.patch`, rebased to `mu_basecore` `e6a6ed8`; the device

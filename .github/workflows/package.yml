@@ -37,7 +37,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: 484b8a6c688ff05271750ee98a81ebfb4a422453 # upstream main at the 2026-12-22 sync
+          ref: 6a8a3639b16b2bae452034e3701b03d8d9a4b111 # upstream main at the 2026-12-23 sync
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v4
