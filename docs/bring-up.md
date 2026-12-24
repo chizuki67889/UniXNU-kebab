@@ -3413,7 +3413,7 @@ request-list differences:
   kernel's target/readback mismatch for the task-management base:
 
 ```
-KEBAB UFS: install UTRLBA 0x206f3000 UTMRBA 0x206f3300
+KEBAB UFS: install UTRLBA 0x206f3000 UTMRBA 0x206f6000
 KEBAB UFS: readback UTRLBA 0x206f3000 UTMRBA 0x9a126000
 ...
 KEBAB UFS: NOP_PRE ringing slot 0
@@ -3434,8 +3434,8 @@ KEBAB UFS: NOP_WR doorbell write returned, DBR 0x1
   NOP still stops at the same point:
 
 ```
-KEBAB UFS: install UTRLBA 0x206f3000 UTMRBA 0x206f3300
-KEBAB UFS: readback UTRLBA 0x206f3000 UTMRBA 0x206f3300
+KEBAB UFS: install UTRLBA 0x206f3000 UTMRBA 0x206f6000
+KEBAB UFS: readback UTRLBA 0x206f3000 UTMRBA 0x206f6000
 ...
 KEBAB UFS: cfg2 0x30f1130f clkreq 0x0 ah8timer 0x0 pre-start
 ...
