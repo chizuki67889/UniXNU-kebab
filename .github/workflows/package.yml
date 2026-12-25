@@ -37,13 +37,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: 0c125dcbc14713d484c1af0867b30b2981103e51 # upstream main at the 2026-12-24 sync
+          ref: ccd2dc1b4e25d518e007812f39ce375164c8cebe # upstream main at the 2026-12-25 sync
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v4
         with:
           repository: chizuki67889/uefi-kebab
-          ref: f3411f30e3674babe880b6a58a1402ee045d22dd # vendor UFSDxe re-enabled for host-state experiments
+          ref: 236f272bf625d3cccb9f3ea751de4898078edbb6 # uefi-kebab with the UFSDxe dump-only mode
           path: uefi-kebab
           submodules: recursive
       - name: tools

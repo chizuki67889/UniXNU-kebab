@@ -23,27 +23,29 @@ One branch builds the iPadOS 17 profile; `--os 17` picks it.
 | `docs/patches/` | Firmware and framework patches; `xnu-history/` keeps the earlier bring-up patch series |
 | `unixnu.lock` | Source pins written by `unixnu fetch` |
 
-## Status (2026-12-24)
+## Status (2026-12-25)
 
 Tested on a KB2000 (12+256, unlocked). Hardware observations are in
 `porting.toml`, the device record page and `docs/bring-up.md`.
 
 | Area | State |
 | --- | --- |
-| Firmware, boot menu, payload volume, DarwinBoot | verified on hardware; the boot image carries the handset live device tree as its firmware FDT (staged by the firmware preflight from `.cache/firmware/live.dtb`), while the format-2 board DTS feeds the ADT only. The 2026-12-23 firmware (`uefi-kebab` `f3411f3`) re-enables the vendor UFSDxe and builds as FD `9cee0e4d...`; the UFSDxe+`TzDxeLA`+`PILDxe` build (FD `ab773f91...`, `kerneltest12`) black-screened before the menu, so those two modules are not built. The UFSDxe-only FD reaches the kernel |
-| UEFI UFS stack | the EDK2 `UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe` stack and its `QcomUfsDxe` adapter are out of the build; `QcomUfsDxe` remains source-only. The vendor `UFSDxe` is re-enabled in `uefi-kebab` `f3411f3` for host and IOMMU initialization. It reaches the kernel and its HALIOMMU/task-list state is visible, but the kernel's first descriptor fetch still stalls. `TzDxeLA`/`PILDxe` stay unbuilt after the `kerneltest12` black screen |
-| Kernel build | `scripts/package.sh` builds it with upstream UniXNU `0c125dc`; the `package` workflow runs the same command on a macOS runner and needs the proprietary inputs under `.cache/firmware`. The firmware edk2 feed is pinned by `feeds.toml` to `mu_basecore` `e6a6ed8`, matching Mu-Silicium `96d84de` |
+| Firmware, boot menu, payload volume, DarwinBoot | verified on hardware; the boot image carries the handset live device tree as its firmware FDT (staged by the firmware preflight from `.cache/firmware/live.dtb`), while the format-2 board DTS feeds the ADT only. The 2026-12-25 `uefi-kebab` fork `236f272` (Mu-Silicium `afbb34f` merged) carries the vendor UFSDxe path and adds the `KEBAB_UFS_DUMP_ONLY` diagnostic mode, built as dump-only FD `15409997...` for Experiment B/C. The earlier 2026-12-23 firmware `f3411f3` builds the normal FD `9cee0e4d...`; the UFSDxe+`TzDxeLA`+`PILDxe` build (FD `ab773f91...`, `kerneltest12`) black-screened before the menu, so those two modules are not built. The UFSDxe-enabled FDs reach the kernel |
+| UEFI UFS stack | the EDK2 `UfsPassThruDxe`/`ScsiBusDxe`/`ScsiDiskDxe` stack and its `QcomUfsDxe` adapter are out of the build; `QcomUfsDxe` remains source-only. The vendor `UFSDxe` is re-enabled in `uefi-kebab` `236f272` for host and IOMMU initialization. It reaches the kernel; the dump-only mode leaves the native UFS streams detached (no valid SMR for `0x0e0`/`0x4e0`), and the kernel's first descriptor fetch still stalls. `KebabUfsClockDxe` also has the `KEBAB_UFS_DUMP_ONLY` read-only diagnostic mode. `TzDxeLA`/`PILDxe` stay unbuilt after the `kerneltest12` black screen |
+| Kernel build | `scripts/package.sh` builds it with upstream UniXNU `ccd2dc1`; the `package` workflow runs the same command on a macOS runner and needs the proprietary inputs under `.cache/firmware`. The firmware edk2 feed is pinned by `feeds.toml` to `mu_basecore` `e6a6ed8`, matching Mu-Silicium `afbb34f` |
 | UFS PHY, link and host | up: `KebabUfsClockDxe` runs the vendor QMP v4 sequence in firmware and reports `pcs raw 1 ready 1 at 0 ms`; the host reads `HCS` with `utrlrdy`, `utmrrdy`, `uicrdy` and DP set. UIC `DME_LINKSTARTUP` completes `UCCS` but returns `UCMDARG2[7:0] = 0x1` (control-command FAILURE), which the earlier `IS 0x0` note missed; the current normal path installs both `UTRLBA` and `UTMRLBA` while keeping the task list stopped |
-| First UFS command | `kerneltest13`/`14` use the UFSDxe-only firmware. The vendor UFSDxe leaves SMMU context banks and a task-management base (`0x9a126000`) behind; the kernel now installs both list bases (`UTRLBA 0x206f3000`, `UTMRBA 0x206f6000`, both read back matching), clears the AH8 idle timer (`0x18=0`), and by default disables the CFG2/clk_req writes and BCM votes. The first doorbell store retires, but the controller leaves `UTRLDBR` set (`DBR=0x1`) and the next register read never returns; there is no `NOP_DONE` or timeout. `kerneltest15` (SMMU mapping off, NOP-first) and `kerneltest16` (SMMU mapping off, TUR-first) are built and ready but were not flashed. The SMMU reports 36-bit address widths (`IDR2=0x5111`) and no fault (`gfsr=0`) |
-| Interconnect vote | TCS1 works. TCS0 is the firmware's busy path (`ctrl 0x1010000`, `cmden 0x3`); TCS1 (`ctrl 0x10000`, `status 0x1`, `cmden 0x0`) was selected. With `IRQ_ENABLE` left untouched, `SN7`/`SN0`/`SH0`/`MC0`/`ACV`/`SN11` and the added `SH4`/`CN0` all completed (`done 1 cmdst 0x10101 status 0x1`); ACV used `vote_x=0`, `vote_y=0x8`. The votes are now off in the current boot args and can be re-enabled with `kebabbcm=1`; the remaining reference differences are the UFSDxe HALIOMMU/SMMU mapping and NOP-first vs TUR-first |
+| First UFS command | Experiment A (TUR-first + I bit, image `84e62e74...`, old kernel `45ada596` / FD `9cee0e4d`) still wedges at `DBR 0x1` after `MARK_C`; both `MARK_WR` and the following register reads returned and there is no `MARK_224_TUR_RETURN`. Experiment B high (dump-only FD `15409997...`, kernel `5ecf4bac`, `kebabsmmu=0`) read native `UTRLBA 0x9a12f000` / `UTMRLBA 0x9a130000`, `HCE 0x1`, `HCS 0x10f`, SMMU `scr0 0x2d0406` (`USFCFG=1`), and **no valid SMR for `0x0e0`/`0x4e0`** (native streams detached); the diagnostic kernel then panicked in a 16 MiB frame-buffer map before the watcher threads, so no bars/DBR data were collected. Experiment C images (same dump-only FD + kernel `57833ba0`, `kebabsmmu=1`) are prepared but unflashed; the old B low image is DO NOT FLASH. Details and hashes are in `docs/bring-up.md` |
+| Interconnect vote | TCS1 works. TCS0 is the firmware's busy path (`ctrl 0x1010000`, `cmden 0x3`); TCS1 (`ctrl 0x10000`, `status 0x1`, `cmden 0x0`) was selected. With `IRQ_ENABLE` left untouched, `SN7`/`SN0`/`SH0`/`MC0`/`ACV`/`SN11` and the added `SH4`/`CN0` all completed (`done 1 cmdst 0x10101 status 0x1`); ACV used `vote_x=0`, `vote_y=0x8`. The votes remain off in the Experiment C arguments (they can be re-enabled with `kebabbcm=1`); Experiment A excluded NOP-first/TUR-first, and the open issue is the detached native UFS SMMU mapping |
 | BSD init and root | the old-fw kernel reaches `bsd_init` and `mountroot`; `IOFindBSDRoot` waits for the root device, which is the blocked UFS command above. The 2026-12-19 upstream-sync kernel (`2d093b3c`) reached `bsd_init` and `vfs_mountroot` when no doorbell was attempted; the mountroot loop reports `root unavailable: 22` and `cannot mount root, error = 19`, with no panic visible. The current UFS path is blocked at the first descriptor fetch |
 | Display, touch, GPU, Wi-Fi | not started; the defconfig keeps those drivers off |
 
 Directions already ruled out on hardware, with the images that show it, are
 listed in `docs/bring-up.md`: kernel-side `REG_UFS_CFG1` writes, `phy+0x0d80`
 reads, UIC DME commands, the SMMU stream detach, high/low DMA placement as the
-primary cause, and the vendor UFSDxe + `TzDxeLA`/`PILDxe` firmware. NOP-first
-versus TUR-first is still under test.
+primary cause, and the vendor UFSDxe + `TzDxeLA`/`PILDxe` firmware. Experiment
+A excluded NOP-first/TUR-first; Experiment B high showed the native UFS SMMU
+streams are detached; Experiment C tests the untouched UFSDxe PHY with the
+kernel's SMMU bypass mapping.
 
 ## Device tree and ADT
 
@@ -135,21 +137,25 @@ everything and finishes in a few minutes. The repository carries the official
 `UNIXNU_UNIQUE_CHIP_ID` secret) and the official `Porting record` check, which
 runs on push and pull request.
 
-The build checkout is upstream UniXNU `main` (`0c125dc`, synced 2026-12-24) with
+The build checkout is upstream UniXNU `main` (`ccd2dc1`, synced 2026-12-25) with
 the components it pins (ArmCpu `13a27d44`, ArmDTPlatform `8491e98`, DarwinBoot
-`28bf7ae`, GopFramebuffer `06b3fbf`, XnuPrelink `0ac4483`, AppleKeyStoreState `f08daac`); `uefi-kebab` is
-`f3411f3` (Mu-Silicium upstream `96d84de` merged, plus the kernel-UFS path,
-SMMU bypass banks, the UEFI UFS stack removed, and the vendor UFSDxe
-re-enabled). The local framework fork
-`chizuki67889/UniXNU` is at `46537e3` and also carries the Linux host build fixes
+`28bf7ae`, GopFramebuffer `c24022f`, XnuPrelink `0ac4483`, AppleKeyStoreState `f08daac`); `uefi-kebab` is
+`236f272` (Mu-Silicium upstream `afbb34f` merged, plus the kernel-UFS path,
+SMMU bypass banks, the UEFI UFS stack removed, the vendor UFSDxe re-enabled and
+the `KEBAB_UFS_DUMP_ONLY` mode). The local framework fork
+`chizuki67889/UniXNU` is at `df9d72e` and also carries the Linux host build fixes
 (`UNIXNU_XCRUN`, `UNIXNU_TCSH` and the v2 `--dtb` argument).
-The 2026-12-24 sync brings upstream's GopFramebuffer `06b3fbf` update (4-layer
-DPU frontend and ABI v2); the device configuration is unchanged.
+The 2026-12-25 sync brings upstream's GopFramebuffer `c24022f` update (macOS
+CursorPlane, swap-queue slots and mode blocks), the macOS CI/security changes
+and the arm64e patch promotions; the iPadOS 17 device configuration is
+unchanged. The Experiment C images already saved were built before this sync
+(local framework `46537e3`, kernel `57833ba0`); the sync does not rebuild
+them.
 `scripts/package.sh` is the upstream `templates/package.sh` unchanged. Two
 patches in [`docs/patches/`](docs/patches/) are applied on top:
 `darwinboot-kebab.patch`, rebased to DarwinBoot `28bf7ae` and applied by the
 firmware preflight to the component, and `unixnu-bootimg-dtb.patch`, rebased to
-upstream main `6a8a363` (still applies to the current `0c125dc`) and applied by hand to the UniXNU checkout because
+upstream main `6a8a363` (still applies to the current `ccd2dc1`; the local Linux fork already carries it) and applied by hand to the UniXNU checkout because
 upstream main only appends the device tree to the kernel while the OnePlus 8T
 ABL requires the header dtb field. The board's `[firmware]` patch is
 `mu-basecore-kebab.patch`, rebased to `mu_basecore` `e6a6ed8`; the device
@@ -202,28 +208,34 @@ every image and measurement. The short version:
 - The firmware's `ArmSmmuDetach()` covers every stream except the display ones.
   `KebabUfsClockDxe` therefore opens the UFS stream IDs `0x0e0` and `0x4e0`
   through unused bypass context banks instead of `S2CR TYPE=BYPASS`. The kernel
-  can write the same mapping again (`kebabsmmu=1`); the current default skips
-  the kernel mapping so the vendor UFSDxe's HALIOMMU setup is preserved.
+  can write the same mapping again (`kebabsmmu=1`); Experiment C uses that with
+  the dump-only firmware, while KebabUfsClockDxe's normal mode installs its own
+  copy.
 - The firmware no longer builds the EDK2 UFS stack or `QcomUfsDxe`; the adapter
-  source stays for reference. The vendor `UFSDxe` is re-enabled in `f3411f3`
-  and initializes the host/IOMMU, leaving a task-management base at
-  `0x9a126000`. The open-source stack had installed and bound through platform
-  callback phase 2, then failed at `DME_LINKSTARTUP` (`UCMDARG2` result `0x1`
-  while HCS reported DP); a `SkipLinkStartup=TRUE` build dropped to 900E in the
-  UEFI stage. The kernel driver owns the controller.
-- The kernel path checks the SMMU as a real 36-bit bypass (`SMMU IDR2=0x5111`)
-  and records no SMMU fault. The first doorbell store retires after the bypass
-  mapping, but the controller never clears `UTRLDBR` (`DBR=0x1`), and SMMU,
-  ICE, CFG2/AH8 clock requests and GCC branches all read back ready. The RPMh
-  TCS1 path is proven: all eight BCM votes (`SN7`/`SN0`/`SH0`/`MC0`/`ACV`/
-  `SN11`/`SH4`/`CN0`) completed with `cmdst 0x10101` and `status 0x1`, with ACV
-  using its enable mask. NOP OUT as the first command still ends at
-  `NOP_WR ... DBR 0x1`. The next test is whether preserving the UFSDxe
-  HALIOMMU/SMMU mapping and/or sending TUR first clears the controller.
-- The low-DMA diagnostic (`kebab233a`) now activates correctly after a
-  boot-arg parse fix, but its device-mapped window still hits the known
-  `bzero`/`dc zva` fault and is not needed on this SMMU, whose 36-bit width
-  accepts the ordinary kernel DMA address.
+  source stays for reference. The vendor `UFSDxe` is re-enabled in the current
+  firmware fork `236f272` (first in `f3411f3`) and initializes the host/IOMMU;
+  the dump-only Experiment B high read native `UTRLBA 0x9a12f000` /
+  `UTMRLBA 0x9a130000` (K14 earlier saw `0x9a126000`). The open-source stack had
+  installed and bound through platform callback phase 2, then failed at
+  `DME_LINKSTARTUP` (`UCMDARG2` result `0x1` while HCS reported DP); a
+  `SkipLinkStartup=TRUE` build dropped to 900E in the UEFI stage. The kernel
+  driver owns the controller.
+- The kernel path checks the SMMU as a real 36-bit interface (`SMMU IDR2=0x5111`);
+  Experiment B high's dump-only native state read `scr0 0x2d0406`
+  (`USFCFG=1`) and found no valid SMR for `0x0e0`/`0x4e0`, so the native UFS
+  streams are detached. Experiment C maps them again with `kebabsmmu=1`. The
+  first doorbell store retires after a bypass mapping, but the controller never
+  clears `UTRLDBR` (`DBR=0x1`), and SMMU, ICE, CFG2/AH8 clock requests and GCC
+  branches all read back ready. The RPMh TCS1 path is proven: all eight BCM
+  votes (`SN7`/`SN0`/`SH0`/`MC0`/`ACV`/`SN11`/`SH4`/`CN0`) completed with
+  `cmdst 0x10101` and `status 0x1`, with ACV using its enable mask. Experiment
+  A's TUR-first test still ends at `DBR 0x1`, so NOP-first/TUR-first is no
+  longer the open question.
+- The `kebablowwin=1` path selects the firmware-reserved 0x94000000 window
+  with explicit volatile word zeroing and no `dc civac`/`dc zva`. Experiment C
+  carries the high-window image as the primary test and the low-window image as
+  the `< 4 GiB` fallback; the old `kerneltest6` `bzero`/`dc zva` failure is no
+  longer the active issue.
 
 ## License
 

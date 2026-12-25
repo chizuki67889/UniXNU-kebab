@@ -14,7 +14,7 @@ id = "xnu"
 title = "OnePlus 8T (kebab)"
 type = "xnu"
 path = "Payloads/kernel.macho"
-args = "-v rd=ufsroot0 ufsroot=userdata rootrw=0 keepsyms=1 kt_fixed_zones=120 kebabfwlog=1 kebabfwlogfull=1 kebabgcc=1 kebabsmmu=0 kebabclkreq=0"
+args = "-v rd=ufsroot0 ufsroot=userdata rootrw=0 keepsyms=1 kt_fixed_zones=120 kebabfwlog=1 kebabfwlogfull=1 kebabgcc=1 kebabsmmu=1 kebabclkreq=0 kebabwatch=1"
 
 [[entry]]
 id = "reset"

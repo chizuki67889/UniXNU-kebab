@@ -3,7 +3,7 @@
 # picked up automatically, and shared SoC support is pinned here.
 
 [[source]]
-# Mu-Silicium 96d84de's Common/Mu and Mu_Basecore submodule expect the
+# Mu-Silicium afbb34f's Common/Mu and Mu_Basecore submodule expect the
 # DeviceStateLib definitions added after the framework's older edk2 pin.
 # Override the framework's edk2 source so the firmware and its submodules
 # come from the same release/202608 commit.

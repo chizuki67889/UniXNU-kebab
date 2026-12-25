@@ -118,7 +118,7 @@ packages = [
   "{tree}/drivers",
   "{tree}/drivers/DarwinBoot",
 ]
-defines = { ENABLE_SECUREBOOT = 0, DEVICE_MODEL = 0 }
+defines = { ENABLE_SECUREBOOT = 0, DEVICE_MODEL = 0, KEBAB_UFS_DUMP_ONLY = 0 }
 
 # ADT inputs. The hardware tree is dts/kebab.dts (SoC DTSI + board); the common
 # ADT generator reads the CPUs, DRAM window, GIC and UFS host from it and the
@@ -154,8 +154,9 @@ kernel_args = [
   "kebabfwlog=1",
   "kebabfwlogfull=1",
   "kebabgcc=1",
-  "kebabsmmu=0",
+  "kebabsmmu=1",
   "kebabclkreq=0",
+  "kebabwatch=1",
 ]
 
 # OnePlus ABL on kebab: header v2 / 4096-byte pages. "fastboot boot" is refused by
